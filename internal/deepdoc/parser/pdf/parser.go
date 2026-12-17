@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"os"
 	"sort"
+	"strings"
 
 	"go.uber.org/zap"
 
@@ -293,6 +295,21 @@ func (p *Parser) processPageWithRenderer(ctx context.Context, engine pdf.PDFEngi
 	}
 }
 
+// skipElectronicOCRDetect reports whether electronic text pages with clean
+// embedded characters should bypass full-page OCRDetect and construct text
+// boxes directly via layout.CharsToBoxes. Defaults to false; enabled when
+// RAGFLOW_DEEPDOC_SKIP_ELECTRONIC_OCR_DETECT is "1", "true", or "yes"
+// (case-insensitive). DLA, TSR, figure/equation VLM, and OCR for scanned or
+// garbled pages remain active.
+func skipElectronicOCRDetect() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("RAGFLOW_DEEPDOC_SKIP_ELECTRONIC_OCR_DETECT"))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
 // processPageBoxes picks the OCR strategy for a single page based on
 // character quality. There is no async/sync split: the decision is
 // page-local and the OCR call path is selected here.
@@ -338,8 +355,12 @@ func (p *Parser) processPageBoxes(ctx context.Context, pageImg image.Image, char
 	if renderErr == nil && pageImg != nil {
 		hasCleanChars := len(chars) > 0 && !isScanNoise && !util.IsGarbledPage(chars)
 		if hasCleanChars {
-			ocrBoxes = p.ocrMergeChars(ctx, pageImg, chars, docAnalyzer, pg, zoom)
-			ocrUsed = ocrBoxes != nil
+			if skipElectronicOCRDetect() {
+				ocrBoxes = lyt.CharsToBoxes(chars, pg, p.Config.SortByTop)
+			} else {
+				ocrBoxes = p.ocrMergeChars(ctx, pageImg, chars, docAnalyzer, pg, zoom)
+				ocrUsed = ocrBoxes != nil
+			}
 		} else {
 			label := "scan page"
 			if len(chars) > 0 && !isScanNoise {
