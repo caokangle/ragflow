@@ -52,3 +52,71 @@ func TestIsUsableVisionImageRejectsPayloadOverVLMByteBudget(t *testing.T) {
 		t.Fatal("base64 payload above the VLM byte budget must be rejected")
 	}
 }
+
+func TestVisionPageImageCache_BoundedLRUAndClear(t *testing.T) {
+	// Nil receiver must be safe.
+	var nilCache *visionPageImageCache
+	if _, ok := nilCache.Get(0); ok {
+		t.Fatal("nil cache must miss")
+	}
+	nilCache.Put(0, image.NewRGBA(image.Rect(0, 0, 1, 1)))
+	nilCache.Clear()
+	if nilCache.Len() != 0 {
+		t.Fatalf("nil cache Len = %d, want 0", nilCache.Len())
+	}
+
+	cache := newVisionPageImageCache(4)
+	img := func(w int) image.Image { return image.NewRGBA(image.Rect(0, 0, w, 1)) }
+
+	// Nil images are never stored.
+	cache.Put(0, nil)
+	if cache.Len() != 0 {
+		t.Fatalf("Len after nil Put = %d, want 0", cache.Len())
+	}
+
+	// Fill to capacity [1, 2, 3, 4].
+	for p := 1; p <= 4; p++ {
+		cache.Put(p, img(p))
+	}
+	if cache.Len() != 4 {
+		t.Fatalf("Len = %d, want 4", cache.Len())
+	}
+
+	// Touch page 1 -> promotes 1 to MRU; order becomes [2, 3, 4, 1].
+	got, ok := cache.Get(1)
+	if !ok || got.Bounds().Dx() != 1 {
+		t.Fatalf("Get(1) = (%v, %v), want width 1 hit", got, ok)
+	}
+
+	// Insert page 5 -> evicts LRU page 2; order becomes [3, 4, 1, 5].
+	cache.Put(5, img(5))
+	if cache.Len() != 4 {
+		t.Fatalf("Len after eviction = %d, want 4", cache.Len())
+	}
+	if _, ok := cache.Get(2); ok {
+		t.Fatal("expected LRU page 2 to be evicted")
+	}
+	for _, p := range []int{1, 3, 4, 5} {
+		if g, ok := cache.Get(p); !ok || g.Bounds().Dx() != p {
+			t.Fatalf("Get(%d) = (%v, %v), want hit with width %d", p, g, ok, p)
+		}
+	}
+
+	// Updating an existing page replaces its image without growing Len.
+	cache.Put(3, img(30))
+	if cache.Len() != 4 {
+		t.Fatalf("Len after update = %d, want 4", cache.Len())
+	}
+	if g, ok := cache.Get(3); !ok || g.Bounds().Dx() != 30 {
+		t.Fatalf("Get(3) after update = (%v, %v), want width 30", g, ok)
+	}
+
+	// Clear releases all entries.
+	cache.Clear()
+	if cache.Len() != 0 {
+		t.Fatalf("Len after Clear = %d, want 0", cache.Len())
+	}
+	if _, ok := cache.Get(3); ok {
+		t.Fatal("expected miss after Clear")
+	}
+}

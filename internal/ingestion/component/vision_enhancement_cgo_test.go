@@ -486,3 +486,63 @@ func TestVisionCropImage_CanceledParentDoesNotRetrySource(t *testing.T) {
 		t.Fatalf("source fetch calls = %d, want one; canceled parent must prevent retries", fetchCalls)
 	}
 }
+
+func TestVisionCropImage_CachesRenderedPagesWithinBound(t *testing.T) {
+	renderCalls := 0
+	oldFetcher := visionSourceFetcher
+	oldOpener := visionEngineOpener
+	t.Cleanup(func() {
+		visionSourceFetcher = oldFetcher
+		visionEngineOpener = oldOpener
+	})
+	visionSourceFetcher = func(context.Context, string, string) ([]byte, error) {
+		return []byte("%PDF-fake-engine-bytes"), nil
+	}
+	visionEngineOpener = func([]byte) (deepdoctype.PDFEngine, error) {
+		return mockVisionEngine{renderCalls: &renderCalls}, nil
+	}
+
+	cropper, err := newVisionImageCropper(context.Background(), nil, map[string]any{"bucket": "b", "path": "p"})
+	if err != nil {
+		t.Fatalf("newVisionImageCropper: %v", err)
+	}
+	pagePos := func(page int) map[string]any {
+		return map[string]any{"_pdf_positions": [][]any{{page, 10.0, 100.0, 10.0, 100.0}}}
+	}
+
+	// Two crops on the same page should render that page only once.
+	if img, err := cropper.Crop(context.Background(), pagePos(1)); err != nil || img == nil || img.Raster == nil {
+		t.Fatalf("first crop page 1: img=%#v err=%v", img, err)
+	}
+	if img, err := cropper.Crop(context.Background(), pagePos(1)); err != nil || img == nil || img.Raster == nil {
+		t.Fatalf("second crop page 1: img=%#v err=%v", img, err)
+	}
+	if renderCalls != 1 {
+		t.Fatalf("renderCalls after two crops on page 1 = %d, want 1", renderCalls)
+	}
+
+	// Four more distinct pages exceed the 4-page LRU capacity and evict page 1.
+	for pg := 2; pg <= 5; pg++ {
+		if img, err := cropper.Crop(context.Background(), pagePos(pg)); err != nil || img == nil || img.Raster == nil {
+			t.Fatalf("crop page %d: img=%#v err=%v", pg, img, err)
+		}
+	}
+	if renderCalls != 5 {
+		t.Fatalf("renderCalls after pages 1..5 = %d, want 5", renderCalls)
+	}
+
+	// Page 1 was evicted, so cropping it again triggers a fresh render.
+	if img, err := cropper.Crop(context.Background(), pagePos(1)); err != nil || img == nil || img.Raster == nil {
+		t.Fatalf("re-crop evicted page 1: img=%#v err=%v", img, err)
+	}
+	if renderCalls != 6 {
+		t.Fatalf("renderCalls after re-cropping evicted page 1 = %d, want 6", renderCalls)
+	}
+
+	if err := cropper.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if c, ok := cropper.(*visionPDFCropper); ok && c.pageCache.Len() != 0 {
+		t.Fatalf("pageCache Len after Close = %d, want 0", c.pageCache.Len())
+	}
+}

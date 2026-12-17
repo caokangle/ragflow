@@ -75,6 +75,8 @@ type visionPDFCropper struct {
 	mu          sync.Mutex
 	initialized bool
 	engine      deepdoctype.PDFEngine
+	renderer    deepdocpdf.PageRenderer
+	pageCache   *visionPageImageCache
 	engErr      error
 	sourceErr   error
 }
@@ -93,6 +95,7 @@ func newVisionImageCropper(ctx context.Context, db *gorm.DB, inputs map[string]a
 		cancelSource:  cancelSource,
 		db:            db,
 		inputs:        inputs,
+		pageCache:     newVisionPageImageCache(visionPageImageCacheCapacity),
 	}, nil
 }
 
@@ -155,19 +158,22 @@ func (c *visionPDFCropper) Crop(ctx context.Context, item map[string]any) (*visi
 	}
 	renderCtx, cancelRender := context.WithTimeout(c.invocationCtx, visionMediaItemBudget)
 	defer cancelRender()
-	if c.engine == nil {
+	c.mu.Lock()
+	eng := c.engine
+	c.mu.Unlock()
+	if eng == nil {
 		return nil, nil
 	}
 	// Render each distinct page the positions span (1-based → 0-based is
-	// handled by PositionsFromMatrix). Reuse the chunker's sliding-window
-	// idea but scope it to this single item: typically one page.
+	// handled by PositionsFromMatrix). A small bounded page cache avoids
+	// re-rendering the same page when multiple figures/tables share a page.
 	pages := make(map[int]struct{}, len(positions))
 	for _, pos := range positions {
 		for _, pn := range pos.PageNumbers {
 			pages[pn] = struct{}{}
 		}
 	}
-	if !pdfPagesRasterWithinVisionLimits(c.engine, pages) {
+	if !pdfPagesRasterWithinVisionLimits(eng, pages) {
 		return nil, nil
 	}
 	single := make(map[int]image.Image, len(pages))
@@ -175,7 +181,7 @@ func (c *visionPDFCropper) Crop(ctx context.Context, item map[string]any) (*visi
 		if err := renderCtx.Err(); err != nil {
 			return nil, err
 		}
-		img, rerr := deepdocpdf.RenderPageToImage(c.engine, pn)
+		img, rerr := c.renderPage(pn)
 		if rerr != nil || img == nil {
 			continue
 		}
@@ -189,6 +195,33 @@ func (c *visionPDFCropper) Crop(ctx context.Context, item map[string]any) (*visi
 		return nil, nil
 	}
 	return &visionImage{Raster: raster}, nil
+}
+
+func (c *visionPDFCropper) renderPage(pn int) (image.Image, error) {
+	if img, ok := c.pageCache.Get(pn); ok {
+		return img, nil
+	}
+	c.mu.Lock()
+	eng := c.engine
+	renderer := c.renderer
+	c.mu.Unlock()
+	if eng == nil {
+		return nil, nil
+	}
+	var (
+		img image.Image
+		err error
+	)
+	if renderer != nil {
+		img, err = renderer.RenderPage(pn, deepdoctype.DlaDPI)
+	} else {
+		img, err = deepdocpdf.RenderPageToImage(eng, pn)
+	}
+	if err != nil || img == nil {
+		return nil, err
+	}
+	c.pageCache.Put(pn, img)
+	return img, nil
 }
 
 func (c *visionPDFCropper) Prepare(ctx context.Context, item map[string]any) error {
@@ -278,6 +311,13 @@ func (c *visionPDFCropper) ensureEngine() error {
 		return err
 	}
 	c.engine = eng
+	renderer, rerr := deepdocpdf.OpenPageRenderer(eng)
+	if rerr != nil {
+		common.Warn("vision enhancement: open reusable PDF page renderer failed; falling back to per-page render",
+			zap.Error(rerr))
+	} else {
+		c.renderer = renderer
+	}
 	return c.engErr
 }
 
@@ -301,9 +341,20 @@ func (c *visionPDFCropper) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.cancelSource()
+	if c.pageCache != nil {
+		c.pageCache.Clear()
+	}
 	var closeErr error
+	if c.renderer != nil {
+		if rerr := c.renderer.Close(); rerr != nil {
+			closeErr = rerr
+		}
+		c.renderer = nil
+	}
 	if c.engine != nil {
-		closeErr = c.engine.Close()
+		if eerr := c.engine.Close(); eerr != nil && closeErr == nil {
+			closeErr = eerr
+		}
 		c.engine = nil
 	}
 	if c.sourceErr != nil && c.invocationCtx.Err() == nil {

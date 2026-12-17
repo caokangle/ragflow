@@ -26,6 +26,7 @@ import (
 	"image/png"
 	"io"
 	"strings"
+	"sync"
 
 	_ "golang.org/x/image/bmp"
 	_ "golang.org/x/image/tiff"
@@ -220,4 +221,88 @@ func encodeVisionRaster(img image.Image) (string, error) {
 		return "", fmt.Errorf("vision image: encoded raster exceeds %d bytes", maxVisionImageBytes)
 	}
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(encoded.Bytes()), nil
+}
+
+const visionPageImageCacheCapacity = 4
+
+type visionPageCacheEntry struct {
+	page int
+	img  image.Image
+}
+
+// visionPageImageCache is a small bounded LRU cache of rendered PDF page
+// images scoped to a single visionPDFCropper lifetime. Multiple figures or
+// tables on the same page hit the cache instead of re-rendering the page,
+// while the fixed slot cap keeps peak raster memory strictly bounded.
+type visionPageImageCache struct {
+	mu       sync.Mutex
+	capacity int
+	entries  []visionPageCacheEntry // ordered LRU (index 0) -> MRU (len-1)
+}
+
+func newVisionPageImageCache(capacity int) *visionPageImageCache {
+	if capacity <= 0 {
+		capacity = visionPageImageCacheCapacity
+	}
+	return &visionPageImageCache{
+		capacity: capacity,
+		entries:  make([]visionPageCacheEntry, 0, capacity),
+	}
+}
+
+func (c *visionPageImageCache) Get(page int) (image.Image, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range c.entries {
+		if c.entries[i].page == page {
+			entry := c.entries[i]
+			copy(c.entries[i:], c.entries[i+1:])
+			c.entries[len(c.entries)-1] = entry
+			return entry.img, true
+		}
+	}
+	return nil, false
+}
+
+func (c *visionPageImageCache) Put(page int, img image.Image) {
+	if c == nil || img == nil || c.capacity <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range c.entries {
+		if c.entries[i].page == page {
+			copy(c.entries[i:], c.entries[i+1:])
+			c.entries[len(c.entries)-1] = visionPageCacheEntry{page: page, img: img}
+			return
+		}
+	}
+	if len(c.entries) >= c.capacity {
+		copy(c.entries, c.entries[1:])
+		c.entries[len(c.entries)-1] = visionPageCacheEntry{page: page, img: img}
+		return
+	}
+	c.entries = append(c.entries, visionPageCacheEntry{page: page, img: img})
+}
+
+func (c *visionPageImageCache) Clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.entries)
+	c.entries = c.entries[:0]
+}
+
+func (c *visionPageImageCache) Len() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries)
 }
