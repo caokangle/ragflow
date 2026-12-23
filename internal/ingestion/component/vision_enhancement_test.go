@@ -1417,10 +1417,25 @@ func TestHasCompleteExtractedTable(t *testing.T) {
 		},
 	}
 	completeVal := *completePtr
-	sparseEnoughRunes := &entity.TableData{
+	sparseLongText := &entity.TableData{
 		Grid: [][]entity.TableCell{
 			{{Text: "Annual Total"}, {Text: ""}, {Text: ""}},
 			{{Text: ""}, {Text: "987654"}, {Text: ""}},
+		},
+	}
+	sparseLongHeaders := &entity.TableData{
+		HeaderRows: 1,
+		Grid: [][]entity.TableCell{
+			{{Text: "Metric"}, {Text: "Q1 Value"}, {Text: ""}},
+			{{Text: ""}, {Text: ""}, {Text: ""}},
+			{{Text: ""}, {Text: ""}, {Text: ""}},
+		},
+	}
+	shortComplete := &entity.TableData{
+		HeaderRows: 1,
+		Grid: [][]entity.TableCell{
+			{{Text: "A"}, {Text: "B"}},
+			{{Text: "1"}, {Text: "2"}},
 		},
 	}
 	sparseTooShort := &entity.TableData{
@@ -1477,13 +1492,15 @@ func TestHasCompleteExtractedTable(t *testing.T) {
 		{"all empty cells", map[string]any{"doc_type_kwd": "table", "table": allEmpty}, false},
 		{"single non-empty cell", map[string]any{"doc_type_kwd": "table", "table": singleCell}, false},
 		{"sparse too short", map[string]any{"doc_type_kwd": "table", "table": sparseTooShort}, false},
+		{"sparse with >=10 runes", map[string]any{"doc_type_kwd": "table", "table": sparseLongText}, false},
+		{"sparse 3x3 grid with long headers", map[string]any{"doc_type_kwd": "table", "table": sparseLongHeaders}, false},
 		{"garbled PUA", map[string]any{"doc_type_kwd": "table", "table": garbledPUA}, false},
 		{"garbled CID", map[string]any{"doc_type_kwd": "table", "table": garbledCID}, false},
 		{"garbled pdf_oxide unmapped hashes", map[string]any{"doc_type_kwd": "table", "table": garbledUnmappedHash}, false},
 		{"image doc_type_kwd rejected", map[string]any{"doc_type_kwd": "image", "table": completePtr}, false},
 		{"complete pointer TableData", map[string]any{"doc_type_kwd": "table", "table": completePtr}, true},
 		{"complete value TableData", map[string]any{"doc_type_kwd": "table", "table": completeVal}, true},
-		{"sparse with >=10 runes", map[string]any{"doc_type_kwd": "table", "table": sparseEnoughRunes}, true},
+		{"complete short-text 2x2 grid", map[string]any{"doc_type_kwd": "table", "table": shortComplete}, true},
 		{"merged cells with covered skipped", map[string]any{"doc_type_kwd": "table", "table": mergedComplete}, true},
 	}
 
@@ -1510,6 +1527,21 @@ func TestVisionEnhancement_PDFTableModes(t *testing.T) {
 			{{Text: ""}, {Text: ""}},
 		},
 	}
+	sparseLongHeaderTable := &entity.TableData{
+		HeaderRows: 1,
+		Grid: [][]entity.TableCell{
+			{{Text: "Metric"}, {Text: "Q1 Value"}, {Text: ""}},
+			{{Text: ""}, {Text: ""}, {Text: ""}},
+			{{Text: ""}, {Text: ""}, {Text: ""}},
+		},
+	}
+	shortCompleteTable := &entity.TableData{
+		HeaderRows: 1,
+		Grid: [][]entity.TableCell{
+			{{Text: "A"}, {Text: "B"}},
+			{{Text: "1"}, {Text: "2"}},
+		},
+	}
 	garbledTable := &entity.TableData{
 		Grid: [][]entity.TableCell{
 			{{Text: "###"}, {Text: "###"}},
@@ -1534,11 +1566,10 @@ func TestVisionEnhancement_PDFTableModes(t *testing.T) {
 		installCropper(t)
 
 		dispatched := parser.ParseResult{
-			JSON: parser.MapsToItems([]map[string]any{{
-				"doc_type_kwd": "table",
-				"table":        completeTable,
-				"positions":    pdfPos,
-			}}),
+			JSON: parser.MapsToItems([]map[string]any{
+				{"doc_type_kwd": "table", "table": completeTable, "positions": pdfPos},
+				{"doc_type_kwd": "table", "table": shortCompleteTable, "positions": pdfPos},
+			}),
 		}
 		_, handled, err := maybeDispatchVisionEnhancement(
 			t.Context(), dao.DB, utility.FileTypePDF, dispatched,
@@ -1548,11 +1579,11 @@ func TestVisionEnhancement_PDFTableModes(t *testing.T) {
 			t.Fatalf("maybeDispatchVisionEnhancement: %v", err)
 		}
 		if handled || len(invoker.images) != 0 {
-			t.Fatalf("handled=%v, VLM calls=%d, want complete electronic PDF table skipped", handled, len(invoker.images))
+			t.Fatalf("handled=%v, VLM calls=%d, want complete electronic PDF tables skipped", handled, len(invoker.images))
 		}
 	})
 
-	t.Run("fallback enhances empty garbled and nil tables", func(t *testing.T) {
+	t.Run("fallback enhances empty sparse garbled and nil tables", func(t *testing.T) {
 		t.Setenv("VISION_ENHANCE_PDF_TABLES", "fallback")
 		invoker := &visionEnhanceCaptureInvoker{}
 		swapVisionGlobals(t, fakeResolver, invoker.invoke, fakePrompt)
@@ -1561,6 +1592,7 @@ func TestVisionEnhancement_PDFTableModes(t *testing.T) {
 		dispatched := parser.ParseResult{
 			JSON: parser.MapsToItems([]map[string]any{
 				{"doc_type_kwd": "table", "table": emptyTable, "positions": pdfPos},
+				{"doc_type_kwd": "table", "table": sparseLongHeaderTable, "positions": pdfPos},
 				{"doc_type_kwd": "table", "table": garbledTable, "positions": pdfPos},
 				{"doc_type_kwd": "table", "positions": pdfPos},
 			}),
@@ -1572,8 +1604,8 @@ func TestVisionEnhancement_PDFTableModes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("maybeDispatchVisionEnhancement: %v", err)
 		}
-		if !handled || len(invoker.images) != 3 {
-			t.Fatalf("handled=%v, VLM calls=%d, want 3 calls for empty/garbled/nil tables", handled, len(invoker.images))
+		if !handled || len(invoker.images) != 4 {
+			t.Fatalf("handled=%v, VLM calls=%d, want 4 calls for empty/sparse/garbled/nil tables", handled, len(invoker.images))
 		}
 	})
 
