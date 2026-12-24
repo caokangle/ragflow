@@ -474,7 +474,7 @@ func describeImage(
 			return resolveTarget(ctx)
 		}, nil,
 		func(ctx context.Context, t *imageVisionTarget) error {
-			target = t
+			target = nil
 			lastContextLength = t.contextLength
 			prepared, ok := preparedByContext[t.contextLength]
 			if !ok {
@@ -494,6 +494,9 @@ func describeImage(
 					map[string]any{"type": "image_url", "image_url": map[string]any{"url": prepared.uri}},
 				},
 			}}
+			// Mark target only after local image preparation succeeds so a
+			// local decode/re-encode error never flips a healthy gp- member.
+			target = t
 			chatModel := modelModule.NewChatModel(t.driver, &t.modelName, t.apiConfig)
 			finish := agentruntime.TrackIO(ctx, "Parser", "VLM", "media=image")
 			r, invErr := chatModel.ChatWithMessages(ctx, messages, &modelModule.ChatConfig{Vision: &visionFlag}, nil)

@@ -10,6 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
+
+	rfcommon "ragflow/internal/common"
 	"ragflow/internal/ingestion/component/knowledge_compiler/common"
 	"ragflow/internal/tokenizer"
 )
@@ -485,6 +490,85 @@ func TestSummarizeTexts_DisablesNestedRetryAndStopsOnPermanentError(t *testing.T
 		}
 		if f.calls != 1 {
 			t.Fatalf("calls = %d, want 1 (no retry on context.Canceled)", f.calls)
+		}
+	})
+}
+
+func TestSummarizeTexts_WarnLogSemantics(t *testing.T) {
+	installObserver := func(t *testing.T) *observer.ObservedLogs {
+		t.Helper()
+		orig := rfcommon.Logger
+		core, logs := observer.New(zapcore.WarnLevel)
+		rfcommon.Logger = zap.New(core)
+		t.Cleanup(func() { rfcommon.Logger = orig })
+		return logs
+	}
+
+	t.Run("canceled context does not emit permanent error warn", func(t *testing.T) {
+		logs := installObserver(t)
+		cancelCtx, cancel := context.WithCancel(common.WithRetryDelay(context.Background(), time.Millisecond))
+		cancel()
+
+		f := &fakeChat{errs: []error{context.Canceled}}
+		if _, err := summarizeTexts(cancelCtx, depsWithChat(f), "llm", "sys", "user", 512); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if entries := logs.All(); len(entries) != 0 {
+			t.Fatalf("expected no warn logs on canceled context, got %v", entries)
+		}
+	})
+
+	t.Run("final transient attempt warn omits retrying suffix", func(t *testing.T) {
+		logs := installObserver(t)
+		f := &fakeChat{
+			errs: []error{
+				errors.New("API request failed with status 503: unavailable"),
+				errors.New("API request failed with status 503: unavailable"),
+				errors.New("API request failed with status 503: unavailable"),
+			},
+		}
+		ctx := common.WithRetryDelay(context.Background(), time.Millisecond)
+		if _, err := summarizeTexts(ctx, depsWithChat(f), "llm", "sys", "user", 512); err == nil {
+			t.Fatal("expected error after exhausting retries")
+		}
+		entries := logs.All()
+		if len(entries) != raptorMaxRetries {
+			t.Fatalf("warn count = %d, want %d", len(entries), raptorMaxRetries)
+		}
+		for i := 0; i < raptorMaxRetries-1; i++ {
+			if !strings.Contains(entries[i].Message, "retrying") {
+				t.Fatalf("attempt %d warn %q should indicate retrying", i+1, entries[i].Message)
+			}
+		}
+		lastMsg := entries[raptorMaxRetries-1].Message
+		if strings.Contains(lastMsg, "retrying") {
+			t.Fatalf("final attempt warn %q must not say retrying", lastMsg)
+		}
+	})
+
+	t.Run("final nil response and error marker warns omit retrying suffix", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			responses []*common.ChatResponse
+		}{
+			{"nil response", []*common.ChatResponse{nil, nil, nil}},
+			{"error marker", []*common.ChatResponse{{Content: "**ERROR**"}, {Content: "**ERROR**"}, {Content: "**ERROR**"}}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				logs := installObserver(t)
+				f := &fakeChat{responses: tc.responses}
+				ctx := common.WithRetryDelay(context.Background(), time.Millisecond)
+				if _, err := summarizeTexts(ctx, depsWithChat(f), "llm", "sys", "user", 512); err == nil {
+					t.Fatal("expected error after exhausting retries")
+				}
+				entries := logs.All()
+				if len(entries) != raptorMaxRetries {
+					t.Fatalf("warn count = %d, want %d", len(entries), raptorMaxRetries)
+				}
+				if strings.Contains(entries[raptorMaxRetries-1].Message, "retrying") {
+					t.Fatalf("final attempt warn %q must not say retrying", entries[raptorMaxRetries-1].Message)
+				}
+			})
 		}
 	})
 }

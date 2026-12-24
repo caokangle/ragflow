@@ -376,3 +376,53 @@ func TestFairScheduler_AnonymousFallbackAndErrorOrdering(t *testing.T) {
 		t.Fatalf("RunBatch error = %v, want %v", err, sentinel)
 	}
 }
+
+func TestFairScheduler_StatsCleanImmediatelyOnReturn(t *testing.T) {
+	pool := New("llm", 4)
+	t.Cleanup(pool.StopWait)
+
+	for i := range 200 {
+		if err := pool.Submit(WithDocID(context.Background(), "doc-submit"), func() error {
+			return nil
+		}); err != nil {
+			t.Fatalf("Submit iter %d: %v", i, err)
+		}
+		if st := pool.Stats(); st.ActiveWorkers != 0 || st.ActiveDocs != 0 || st.QueuedTasks != 0 {
+			t.Fatalf("iter %d after Submit return: stale stats %+v, want ActiveWorkers=0 ActiveDocs=0 QueuedTasks=0", i, st)
+		}
+	}
+
+	for i := range 50 {
+		jobs := make([]Job, 8)
+		for j := range jobs {
+			jobs[j] = func() error { return nil }
+		}
+		if err := pool.RunBatch(WithDocID(context.Background(), "doc-batch"), jobs); err != nil {
+			t.Fatalf("RunBatch iter %d: %v", i, err)
+		}
+		if st := pool.Stats(); st.ActiveWorkers != 0 || st.ActiveDocs != 0 || st.QueuedTasks != 0 {
+			t.Fatalf("iter %d after RunBatch return: stale stats %+v, want ActiveWorkers=0 ActiveDocs=0 QueuedTasks=0", i, st)
+		}
+	}
+
+	// Verify retiring a busy worker updates live/active counts before Submit wakes.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- pool.Submit(WithDocID(context.Background(), "doc-retire"), func() error {
+			close(started)
+			<-release
+			return nil
+		})
+	}()
+	<-started
+	pool.Resize(2)
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("retire Submit: %v", err)
+	}
+	if st := pool.Stats(); st.ActiveWorkers != 0 || st.ActiveDocs != 0 {
+		t.Fatalf("after Resize+Submit return: stale stats %+v, want ActiveWorkers=0 ActiveDocs=0", st)
+	}
+}

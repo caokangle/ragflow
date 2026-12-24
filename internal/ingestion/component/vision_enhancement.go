@@ -342,6 +342,7 @@ func maybeDispatchVisionEnhancement(
 	var prompt string
 	var seed visionModelSeed
 	var gateContextLength int
+	var activeContextLength atomic.Int64
 	vlmReady := false
 	var resolveErr error
 	if tenantID != "" {
@@ -377,6 +378,7 @@ func maybeDispatchVisionEnhancement(
 			vlmReady = err == nil && gateDriver != nil
 			if vlmReady {
 				seed.store(gateDriver, gateModel, gateID, gateConfig, gateContextLength, seedFromGroup)
+				activeContextLength.Store(int64(gateContextLength))
 			}
 		}
 		resolveErr = err
@@ -434,6 +436,7 @@ func maybeDispatchVisionEnhancement(
 		}
 		var resource *visionImage
 		itemPrompt := prompt
+		preparedContextLength := int(activeContextLength.Load())
 		func() {
 			// Clone before materializing: RawItem.ToMap returns the shared
 			// map, and filling in image bytes must not mutate the parse result.
@@ -449,7 +452,7 @@ func maybeDispatchVisionEnhancement(
 				if ctx.Err() == nil {
 					if payload, _ := item["image"].(string); isUsableVisionImage(payload) {
 						resource = &visionImage{VLMData: payload, VLMDataValidated: true}
-						if perr := prepareVisionImageForVLM(resource, gateContextLength); perr != nil {
+						if perr := prepareVisionImageForVLM(resource, preparedContextLength); perr != nil {
 							failures[slot] = fmt.Sprintf("image encoding failed: %v", perr)
 						}
 					}
@@ -467,7 +470,7 @@ func maybeDispatchVisionEnhancement(
 				if ctx.Err() == nil && vlmReady {
 					if payload, _ := item["image"].(string); isUsableVisionImage(payload) {
 						resource = &visionImage{VLMData: payload, VLMDataValidated: true}
-						if perr := prepareVisionImageForVLM(resource, gateContextLength); perr != nil {
+						if perr := prepareVisionImageForVLM(resource, preparedContextLength); perr != nil {
 							failures[slot] = fmt.Sprintf("image encoding failed: %v", perr)
 						}
 					}
@@ -505,7 +508,7 @@ func maybeDispatchVisionEnhancement(
 				}
 			}
 			if ctx.Err() == nil && vlmReady {
-				if perr := prepareVisionImageForVLM(resource, gateContextLength); perr != nil {
+				if perr := prepareVisionImageForVLM(resource, preparedContextLength); perr != nil {
 					failures[slot] = fmt.Sprintf("image encoding failed: %v", perr)
 				}
 			}
@@ -530,7 +533,7 @@ func maybeDispatchVisionEnhancement(
 			continue
 		}
 		wg.Add(1)
-		go func(slot int, imageData string, stats visionImageStats) {
+		go func(slot int, itemPrompt, imageData string, stats visionImageStats, preparedCtxLen int) {
 			defer wg.Done()
 			defer releaseSlot()
 			defer func() {
@@ -540,34 +543,37 @@ func maybeDispatchVisionEnhancement(
 				}
 			}()
 
-			messages := buildVisionMessages(itemPrompt, imageData)
-			if len(messages) == 0 {
+			if len(buildVisionMessages(itemPrompt, imageData)) == 0 {
 				failures[slot] = "could not build a VLM request"
 				return
 			}
-			resp, ierr := visionChatWithFailover(ctx, db, tenantID, vision.modelID, messages, visionChatInvoker, &seed)
+			resp, finalStats, finalContextLength, ierr := visionChatWithFailover(
+				ctx, db, tenantID, vision.modelID,
+				itemPrompt, imageData, stats, preparedCtxLen, &activeContextLength,
+				visionChatInvoker, &seed,
+			)
 			if ierr != nil {
 				common.Warn("vision enhancement: VLM request failed",
-					zap.Int("orig_width", stats.OrigWidth),
-					zap.Int("orig_height", stats.OrigHeight),
-					zap.Int64("orig_pixels", stats.OrigPixels()),
-					zap.Int("sent_width", stats.SentWidth),
-					zap.Int("sent_height", stats.SentHeight),
-					zap.Int64("sent_pixels", stats.SentPixels()),
-					zap.Int("sent_bytes", stats.SentBytes),
-					zap.Int("encoded_bytes", stats.EncodedBytes),
-					zap.Bool("resized", stats.Resized),
-					zap.Int("context_length", gateContextLength),
+					zap.Int("orig_width", finalStats.OrigWidth),
+					zap.Int("orig_height", finalStats.OrigHeight),
+					zap.Int64("orig_pixels", finalStats.OrigPixels()),
+					zap.Int("sent_width", finalStats.SentWidth),
+					zap.Int("sent_height", finalStats.SentHeight),
+					zap.Int64("sent_pixels", finalStats.SentPixels()),
+					zap.Int("sent_bytes", finalStats.SentBytes),
+					zap.Int("encoded_bytes", finalStats.EncodedBytes),
+					zap.Bool("resized", finalStats.Resized),
+					zap.Int("context_length", finalContextLength),
 					zap.Error(ierr),
 				)
-				failures[slot] = fmt.Sprintf("VLM request failed (%s): %v", stats.Summary(), ierr)
+				failures[slot] = fmt.Sprintf("VLM request failed (%s): %v", finalStats.Summary(), ierr)
 				return
 			}
 			descriptions[slot] = extractVisionAnswer(resp)
 			if strings.TrimSpace(descriptions[slot]) == "" {
 				failures[slot] = "VLM returned an empty description"
 			}
-		}(slot, resource.VLMData, resource.Stats)
+		}(slot, itemPrompt, resource.VLMData, resource.Stats, preparedContextLength)
 	}
 	if err := cropper.Close(); err != nil {
 		dispatched.Warnings = append(dispatched.Warnings, fmt.Sprintf("vision enhancement cleanup failed: %v", err))
@@ -736,21 +742,48 @@ func (s *visionModelSeed) take() (modelModule.ModelDriver, string, string, *mode
 	return s.driver, s.modelName, s.modelID, s.apiConfig, s.contextLength, s.fromGroup, true
 }
 
+func mergePreparedVisionStats(base, next visionImageStats) visionImageStats {
+	merged := next
+	if base.OrigWidth > 0 && base.OrigHeight > 0 {
+		merged.OrigWidth = base.OrigWidth
+		merged.OrigHeight = base.OrigHeight
+	}
+	merged.Resized = base.Resized || next.Resized
+	return merged
+}
+
+func isTighterVisionLimits(targetPixels int64, targetEdge int, basePixels int64, baseEdge int) bool {
+	if targetPixels > 0 && (basePixels <= 0 || targetPixels < basePixels) {
+		return true
+	}
+	if targetEdge > 0 && (baseEdge <= 0 || targetEdge < baseEdge) {
+		return true
+	}
+	return false
+}
+
 // visionChatWithFailover wraps one VLM invocation with model-group failover:
 // resolution runs per attempt so a gp- reference re-picks the current member,
 // and only an invocation that actually targeted a resolved gp- member flips
 // it inactive and replays. A fallback to the tenant default says nothing
 // about any member's health, so its failures must not flip one. The first
-// attempt consumes the readiness-gate seed when one is available.
+// attempt consumes the readiness-gate seed when one is available. When
+// failover switches to a member with a tighter context budget, the payload is
+// re-downsampled (cached per context length) before invoking the VLM, and
+// activeContextLength is updated so subsequent items inherit the active limit.
 func visionChatWithFailover(
 	ctx context.Context,
 	db *gorm.DB,
 	tenantID string,
 	modelRef string,
-	messages []modelModule.Message,
+	itemPrompt string,
+	imageData string,
+	preparedStats visionImageStats,
+	preparedContextLength int,
+	activeContextLength *atomic.Int64,
 	invoker func(context.Context, modelModule.ModelDriver, string, []modelModule.Message, *modelModule.APIConfig) (*modelModule.ChatResponse, error),
 	seed *visionModelSeed,
-) (*modelModule.ChatResponse, error) {
+) (*modelModule.ChatResponse, visionImageStats, int, error) {
 	type visionTarget struct {
 		driver    modelModule.ModelDriver
 		modelName string
@@ -795,8 +828,18 @@ func visionChatWithFailover(
 		target.fromGroup = refIsGroup && primary
 		return target, nil
 	}
+	type preparedVisionMessages struct {
+		messages []modelModule.Message
+		stats    visionImageStats
+	}
+	baseMaxPixels, baseMaxEdge := effectiveVisionImageLimits(preparedContextLength)
+	baseMessages := buildVisionMessages(itemPrompt, imageData)
+	preparedByContext := make(map[int]preparedVisionMessages)
+
 	var target *visionTarget
 	var resp *modelModule.ChatResponse
+	lastStats := preparedStats
+	lastContextLength := preparedContextLength
 	err := dao.InvokeWithGroupFailover(ctx, db, tenantID, entity.ModelTypeImage2Text, modelRef,
 		resolveTarget,
 		func(ctx context.Context) (*visionTarget, error) {
@@ -805,6 +848,44 @@ func visionChatWithFailover(
 			return resolveTarget(ctx)
 		},
 		func(ctx context.Context, t *visionTarget) error {
+			target = nil
+			lastContextLength = t.contextLength
+			if activeContextLength != nil {
+				activeContextLength.Store(int64(t.contextLength))
+			}
+
+			messages := baseMessages
+			stats := preparedStats
+			targetMaxPixels, targetMaxEdge := effectiveVisionImageLimits(t.contextLength)
+			if isTighterVisionLimits(targetMaxPixels, targetMaxEdge, baseMaxPixels, baseMaxEdge) {
+				if cached, ok := preparedByContext[t.contextLength]; ok {
+					messages = cached.messages
+					stats = cached.stats
+				} else {
+					uri, nextStats, prepErr := prepareVisionPayloadForVLM(imageData, t.contextLength)
+					mergedStats := mergePreparedVisionStats(preparedStats, nextStats)
+					if prepErr != nil {
+						lastStats = mergedStats
+						return prepErr
+					}
+					rebuilt := buildVisionMessages(itemPrompt, uri)
+					if len(rebuilt) == 0 {
+						lastStats = mergedStats
+						return fmt.Errorf("could not build a VLM request")
+					}
+					prepared := preparedVisionMessages{messages: rebuilt, stats: mergedStats}
+					preparedByContext[t.contextLength] = prepared
+					messages = prepared.messages
+					stats = prepared.stats
+				}
+			}
+			if len(messages) == 0 {
+				lastStats = stats
+				return fmt.Errorf("could not build a VLM request")
+			}
+			lastStats = stats
+			// Mark target only after local image preparation and message
+			// assembly succeed so a local error never flips a healthy gp- member.
 			target = t
 			r, invErr := invoker(ctx, t.driver, t.modelName, messages, t.apiConfig)
 			if invErr == nil {
@@ -817,7 +898,7 @@ func visionChatWithFailover(
 			return target != nil && target.fromGroup && groupModelFailoverCanRetry(failErr)
 		})
 	if err != nil {
-		return nil, err
+		return nil, lastStats, lastContextLength, err
 	}
-	return resp, nil
+	return resp, lastStats, lastContextLength, nil
 }

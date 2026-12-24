@@ -346,3 +346,46 @@ func TestPrepareVisionPayloadForVLM_PreservesSmallAndResizesOversized(t *testing
 		t.Fatalf("decoded resized inline image %v != stats %dx%d", decoded.Bounds(), bigStats.SentWidth, bigStats.SentHeight)
 	}
 }
+
+func TestPrepareVisionImageForVLM_WhitespaceAroundInvalidBase64DoesNotValidate(t *testing.T) {
+	t.Setenv(common.EnvVisionMaxImagePixels, "")
+	t.Setenv(common.EnvVisionMaxImageEdge, "")
+
+	cases := []struct {
+		name    string
+		raw     string
+		wantVal bool
+	}{
+		{"invalid raw base64 with leading/trailing spaces", "  !!!not-base64!!!  ", false},
+		{"invalid data URI with whitespace", "\t data:image/png;base64,!!!bad!!! \n", false},
+		{"whitespace only clears payload", "   \t\n  ", false},
+		{"valid base64 of non-image bytes with spaces", "  YWJjZA==  ", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := &visionImage{VLMData: tc.raw, VLMDataValidated: false}
+			if err := prepareVisionImageForVLM(res, 16384); err != nil {
+				t.Fatalf("prepareVisionImageForVLM: %v", err)
+			}
+			if res.VLMDataValidated != tc.wantVal {
+				t.Fatalf("VLMDataValidated = %v, want %v (data=%q stats=%+v)",
+					res.VLMDataValidated, tc.wantVal, res.VLMData, res.Stats)
+			}
+		})
+	}
+
+	// Valid PNG with surrounding whitespace still trims and validates cleanly.
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 32, 24))); err != nil {
+		t.Fatal(err)
+	}
+	trimmedURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+	res := &visionImage{VLMData: "  " + trimmedURI + "\n", VLMDataValidated: false}
+	if err := prepareVisionImageForVLM(res, 16384); err != nil {
+		t.Fatalf("prepareVisionImageForVLM(valid png): %v", err)
+	}
+	if !res.VLMDataValidated || res.VLMData != trimmedURI {
+		t.Fatalf("valid PNG with whitespace: validated=%v dataMatch=%v stats=%+v",
+			res.VLMDataValidated, res.VLMData == trimmedURI, res.Stats)
+	}
+}

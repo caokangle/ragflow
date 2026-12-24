@@ -27,8 +27,15 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/glebarez/sqlite"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
+	"gorm.io/gorm"
 
 	"ragflow/internal/common"
 	"ragflow/internal/dao"
@@ -41,8 +48,6 @@ import (
 	"ragflow/internal/parser/media"
 	"ragflow/internal/parser/parser"
 	"ragflow/internal/utility"
-
-	"gorm.io/gorm"
 )
 
 type visionEnhanceFakeDriver struct {
@@ -1754,6 +1759,281 @@ func TestVisionEnhancement_RespectsModelContextLengthAndLogsFailureStats(t *test
 			if !strings.Contains(joined, want) {
 				t.Fatalf("warnings %q missing %q", joined, want)
 			}
+		}
+	})
+}
+
+type gatedInlineVisionCropper struct {
+	gateSecond <-chan struct{}
+	calls      atomic.Int32
+}
+
+func (c *gatedInlineVisionCropper) Prepare(ctx context.Context, _ map[string]any) error {
+	if c.calls.Add(1) == 2 && c.gateSecond != nil {
+		select {
+		case <-c.gateSecond:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (c *gatedInlineVisionCropper) Crop(_ context.Context, item map[string]any) (*visionImage, error) {
+	payload, _ := item["image"].(string)
+	return &visionImage{VLMData: payload, VLMDataValidated: true}, nil
+}
+
+func (*gatedInlineVisionCropper) Close() error { return nil }
+
+func TestVisionEnhancement_GroupFailoverDownsamplesForTighterContextAndUpdatesState(t *testing.T) {
+	t.Setenv(common.EnvVisionMaxImagePixels, "")
+	t.Setenv(common.EnvVisionMaxImageEdge, "")
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	const groupRef = "gp-88b17c7a88b17c7a88b17c7a88b17c7a"
+
+	// 2400x2000 = 4.8M px: fits 32768's default 6MP budget untouched, but exceeds
+	// 8192's (8192-4096)*600 = 2,457,600 px budget and must be downsampled.
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 2400, 2000))); err != nil {
+		t.Fatalf("encode test image: %v", err)
+	}
+	inlineURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+
+	extractImageDims := func(t *testing.T, msgs []modelModule.Message) (int, int) {
+		t.Helper()
+		if len(msgs) == 0 {
+			t.Fatal("expected non-empty VLM messages")
+		}
+		parts, ok := msgs[0].Content.([]interface{})
+		if !ok || len(parts) < 2 {
+			t.Fatalf("unexpected VLM message content: %#v", msgs[0].Content)
+		}
+		imgPart, _ := parts[1].(map[string]any)
+		imgURL, _ := imgPart["image_url"].(map[string]any)
+		uri, _ := imgURL["url"].(string)
+		decoded, _ := decodeDataURIImage(t, uri)
+		return decoded.Bounds().Dx(), decoded.Bounds().Dy()
+	}
+
+	t.Run("failover 32768 to 8192 re-downsamples retry and updates subsequent item context", func(t *testing.T) {
+		origResolveModel := resolveModelConfig
+		origCropper := visionImageCropperFactory
+		t.Cleanup(func() {
+			resolveModelConfig = origResolveModel
+			visionImageCropperFactory = origCropper
+		})
+
+		item0FailedOver := make(chan struct{})
+		var closeGateOnce sync.Once
+		cropper := &gatedInlineVisionCropper{gateSecond: item0FailedOver}
+		visionImageCropperFactory = func(context.Context, *gorm.DB, map[string]any) (visionImageCropper, error) {
+			return cropper, nil
+		}
+
+		var resolveCalls atomic.Int32
+		resolveModelConfig = func(context.Context, *gorm.DB, string, entity.ModelType, string) (modelModule.ModelDriver, string, string, *modelModule.APIConfig, int, error) {
+			if resolveCalls.Add(1) == 1 {
+				return &visionEnhanceFakeDriver{}, "vlm-32k", "member-32k", &modelModule.APIConfig{}, 32768, nil
+			}
+			return &visionEnhanceFakeDriver{}, "vlm-8k", "member-8k", &modelModule.APIConfig{}, 8192, nil
+		}
+
+		type callRecord struct {
+			model string
+			w, h  int
+		}
+		var mu sync.Mutex
+		var calls []callRecord
+
+		swapVisionGlobals(t, nil, func(_ context.Context, _ modelModule.ModelDriver, modelName string, msgs []modelModule.Message, _ *modelModule.APIConfig) (*modelModule.ChatResponse, error) {
+			w, h := extractImageDims(t, msgs)
+			mu.Lock()
+			calls = append(calls, callRecord{model: modelName, w: w, h: h})
+			mu.Unlock()
+			if modelName == "vlm-32k" {
+				return nil, errors.New("API request failed with status 503: upstream overloaded")
+			}
+			closeGateOnce.Do(func() { close(item0FailedOver) })
+			ans := "described by " + modelName
+			return &modelModule.ChatResponse{Answer: &ans}, nil
+		}, fakePrompt)
+
+		dispatched := parser.ParseResult{
+			JSON: parser.MapsToItems([]map[string]any{
+				{"text": "", "image": inlineURI, "doc_type_kwd": "image"},
+				{"text": "", "image": inlineURI, "doc_type_kwd": "image"},
+			}),
+		}
+		res, handled, err := maybeDispatchVisionEnhancement(
+			t.Context(), db, utility.FileTypePDF, dispatched,
+			map[string]any{"tenant_id": "t1"},
+			visionSettings{modelID: groupRef},
+			progress.Window{},
+		)
+		if err != nil || !handled {
+			t.Fatalf("maybeDispatchVisionEnhancement: handled=%v err=%v", handled, err)
+		}
+		if len(res.Warnings) != 0 {
+			t.Fatalf("unexpected warnings: %v", res.Warnings)
+		}
+		if len(calls) != 3 {
+			t.Fatalf("VLM calls = %+v, want 3 (item0 on 32k fail, item0 retry on 8k, item1 on 8k)", calls)
+		}
+		// Call 0: item0 initial attempt on 32k member kept original 2400x2000.
+		if calls[0].model != "vlm-32k" || calls[0].w != 2400 || calls[0].h != 2000 {
+			t.Fatalf("call[0] = %+v, want vlm-32k 2400x2000", calls[0])
+		}
+		// Call 1: item0 failover retry on 8k member was re-downsampled <= 2,457,600 px.
+		if calls[1].model != "vlm-8k" || int64(calls[1].w)*int64(calls[1].h) > 2_457_600 || calls[1].w >= 2400 {
+			t.Fatalf("call[1] = %+v, want vlm-8k downsampled <= 2457600 px", calls[1])
+		}
+		// Call 2: subsequent item1 inherited updated activeContextLength=8192 directly.
+		if calls[2].model != "vlm-8k" || int64(calls[2].w)*int64(calls[2].h) > 2_457_600 || calls[2].w >= 2400 {
+			t.Fatalf("call[2] = %+v, want vlm-8k downsampled <= 2457600 px", calls[2])
+		}
+	})
+
+	t.Run("failure after failover logs active 8192 context_length and final resized stats", func(t *testing.T) {
+		origResolveModel := resolveModelConfig
+		origLogger := common.Logger
+		t.Cleanup(func() {
+			resolveModelConfig = origResolveModel
+			common.Logger = origLogger
+		})
+
+		obsCore, logs := observer.New(zapcore.WarnLevel)
+		common.Logger = zap.New(obsCore)
+
+		var resolveCalls atomic.Int32
+		resolveModelConfig = func(context.Context, *gorm.DB, string, entity.ModelType, string) (modelModule.ModelDriver, string, string, *modelModule.APIConfig, int, error) {
+			switch resolveCalls.Add(1) {
+			case 1:
+				return &visionEnhanceFakeDriver{}, "vlm-32k", "member-32k", &modelModule.APIConfig{}, 32768, nil
+			case 2:
+				return &visionEnhanceFakeDriver{}, "vlm-8k", "member-8k", &modelModule.APIConfig{}, 8192, nil
+			default:
+				return nil, "", "", nil, 0, errors.New("no active group members left")
+			}
+		}
+
+		swapVisionGlobals(t, func(context.Context, *gorm.DB, string, entity.ModelType) (modelModule.ModelDriver, string, string, *modelModule.APIConfig, int, error) {
+			return nil, "", "", nil, 0, errors.New("no tenant default")
+		}, func(_ context.Context, _ modelModule.ModelDriver, modelName string, msgs []modelModule.Message, _ *modelModule.APIConfig) (*modelModule.ChatResponse, error) {
+			w, h := extractImageDims(t, msgs)
+			if modelName == "vlm-32k" {
+				if w != 2400 || h != 2000 {
+					t.Errorf("32k attempt received %dx%d, want 2400x2000", w, h)
+				}
+				return nil, errors.New("API request failed with status 503: member-32k down")
+			}
+			if int64(w)*int64(h) > 2_457_600 {
+				t.Errorf("8k retry received %dx%d (%d px), want <= 2457600 px", w, h, int64(w)*int64(h))
+			}
+			return nil, errors.New("API request failed with status 502: member-8k down")
+		}, fakePrompt)
+
+		dispatched := parser.ParseResult{
+			JSON: parser.MapsToItems([]map[string]any{{
+				"text":         "",
+				"image":        inlineURI,
+				"doc_type_kwd": "image",
+			}}),
+		}
+		res, _, err := maybeDispatchVisionEnhancement(
+			t.Context(), db, utility.FileTypePDF, dispatched,
+			map[string]any{"tenant_id": "t1"},
+			visionSettings{modelID: groupRef},
+			progress.Window{},
+		)
+		if err != nil {
+			t.Fatalf("maybeDispatchVisionEnhancement: %v", err)
+		}
+
+		entries := logs.FilterMessage("vision enhancement: VLM request failed").All()
+		if len(entries) != 1 {
+			t.Fatalf("expected 1 VLM failure warning log, got %d", len(entries))
+		}
+		fields := entries[0].ContextMap()
+		if got, ok := fields["context_length"].(int64); !ok || got != 8192 {
+			t.Fatalf("logged context_length = %#v, want 8192", fields["context_length"])
+		}
+		if got, ok := fields["orig_width"].(int64); !ok || got != 2400 {
+			t.Fatalf("logged orig_width = %#v, want 2400", fields["orig_width"])
+		}
+		if got, ok := fields["orig_height"].(int64); !ok || got != 2000 {
+			t.Fatalf("logged orig_height = %#v, want 2000", fields["orig_height"])
+		}
+		if got, ok := fields["sent_pixels"].(int64); !ok || got <= 0 || got > 2_457_600 {
+			t.Fatalf("logged sent_pixels = %#v, want (0, 2457600]", fields["sent_pixels"])
+		}
+		if got, ok := fields["resized"].(bool); !ok || !got {
+			t.Fatalf("logged resized = %#v, want true", fields["resized"])
+		}
+		joined := strings.Join(res.Warnings, "\n")
+		if !strings.Contains(joined, "orig=2400x2000") {
+			t.Fatalf("warnings %q missing original dimensions orig=2400x2000", joined)
+		}
+	})
+
+	t.Run("local prepErr during failover retry does not flip healthy 8k member", func(t *testing.T) {
+		origResolveModel := resolveModelConfig
+		t.Cleanup(func() { resolveModelConfig = origResolveModel })
+
+		var resolveCalls atomic.Int32
+		resolveModelConfig = func(context.Context, *gorm.DB, string, entity.ModelType, string) (modelModule.ModelDriver, string, string, *modelModule.APIConfig, int, error) {
+			switch resolveCalls.Add(1) {
+			case 1:
+				return &visionEnhanceFakeDriver{}, "vlm-32k", "member-32k", &modelModule.APIConfig{}, 32768, nil
+			case 2:
+				return &visionEnhanceFakeDriver{}, "vlm-8k", "member-8k", &modelModule.APIConfig{}, 8192, nil
+			default:
+				return &visionEnhanceFakeDriver{}, "vlm-third", "member-third", &modelModule.APIConfig{}, 8192, nil
+			}
+		}
+
+		var invokeCalls atomic.Int32
+		swapVisionGlobals(t, nil, func(_ context.Context, _ modelModule.ModelDriver, modelName string, _ []modelModule.Message, _ *modelModule.APIConfig) (*modelModule.ChatResponse, error) {
+			invokeCalls.Add(1)
+			if modelName == "vlm-32k" {
+				return nil, errors.New("API request failed with status 503: member-32k down")
+			}
+			t.Errorf("unexpected VLM invocation on %s after local prepErr", modelName)
+			return nil, errors.New("unexpected")
+		}, fakePrompt)
+
+		// Corrupted 2400x2000 PNG passes 32768 prepare (no decode) then fails
+		// locally on 8192 failover resize.
+		corruptedURI := corruptedPNGDataURI(t, 2400, 2000)
+		dispatched := parser.ParseResult{
+			JSON: parser.MapsToItems([]map[string]any{{
+				"text":         "",
+				"image":        corruptedURI,
+				"doc_type_kwd": "image",
+			}}),
+		}
+		res, _, err := maybeDispatchVisionEnhancement(
+			t.Context(), db, utility.FileTypePDF, dispatched,
+			map[string]any{"tenant_id": "t1"},
+			visionSettings{modelID: groupRef},
+			progress.Window{},
+		)
+		if err != nil {
+			t.Fatalf("maybeDispatchVisionEnhancement: %v", err)
+		}
+		if got := resolveCalls.Load(); got != 2 {
+			t.Fatalf("resolveModelConfig calls = %d, want 2 (must not flip member-8k on local prepErr)", got)
+		}
+		if got := invokeCalls.Load(); got != 1 {
+			t.Fatalf("invoker calls = %d, want 1", got)
+		}
+		joined := strings.Join(res.Warnings, "\n")
+		if !strings.Contains(joined, "decode for resize") || strings.Contains(joined, "exhausted") {
+			t.Fatalf("warnings = %q, want local decode error without group exhaustion", joined)
 		}
 	})
 }

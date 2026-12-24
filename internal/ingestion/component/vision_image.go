@@ -318,6 +318,7 @@ func prepareVisionImageForVLM(resource *visionImage, contextLength int) error {
 		resource.Stats = stats
 		if err != nil {
 			resource.VLMData = ""
+			resource.VLMDataValidated = false
 			return err
 		}
 		resource.VLMData = dataURI
@@ -332,9 +333,18 @@ func prepareVisionImageForVLM(resource *visionImage, contextLength int) error {
 			resource.VLMDataValidated = false
 			return err
 		}
+		if dataURI == "" {
+			resource.VLMData = ""
+			resource.VLMDataValidated = false
+			return nil
+		}
 		if dataURI != resource.VLMData {
 			resource.VLMData = dataURI
-			resource.VLMDataValidated = dataURI != ""
+		}
+		// Only mark validated when the payload actually decoded/re-encoded as a
+		// valid image; trimming whitespace around invalid base64 must not pass.
+		if stats.SentWidth > 0 && stats.SentHeight > 0 && stats.MIME != "" {
+			resource.VLMDataValidated = true
 		}
 	}
 	return nil

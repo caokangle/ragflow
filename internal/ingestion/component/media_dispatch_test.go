@@ -27,9 +27,11 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 
 	"ragflow/internal/common"
@@ -1157,4 +1159,135 @@ func TestMaybeDispatchImage_DownsamplesOversizedStandaloneImage(t *testing.T) {
 	if w > 3200 || h > 3200 || int64(w)*int64(h) > 2_457_600 {
 		t.Fatalf("standalone image sent as %dx%d (%d px), exceeds 8192 context budget or 3200 edge", w, h, int64(w)*int64(h))
 	}
+}
+
+type failingImageVisionDriver struct {
+	modelModule.ModelDriver
+	mu    sync.Mutex
+	calls int
+	err   error
+}
+
+func (d *failingImageVisionDriver) ChatWithMessages(context.Context, string, []modelModule.Message, *modelModule.APIConfig, *modelModule.ChatConfig, *common.ModelUsage) (*modelModule.ChatResponse, error) {
+	d.mu.Lock()
+	d.calls++
+	d.mu.Unlock()
+	return nil, d.err
+}
+
+func corruptedPNGDataURI(t *testing.T, w, h int) string {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, w, h))); err != nil {
+		t.Fatalf("encode %dx%d png: %v", w, h, err)
+	}
+	raw := buf.Bytes()
+	// Keep PNG signature (8B) + complete IHDR chunk (25B) + 7 truncated bytes so
+	// image.DecodeConfig succeeds with w x h while image.Decode fails locally.
+	if len(raw) <= 40 {
+		t.Fatalf("unexpectedly short png (%d bytes)", len(raw))
+	}
+	corrupted := append([]byte(nil), raw[:40]...)
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(corrupted)
+}
+
+func TestDescribeImage_LocalPrepErrorDoesNotTriggerGroupFailover(t *testing.T) {
+	t.Setenv(common.EnvVisionMaxImagePixels, "")
+	t.Setenv(common.EnvVisionMaxImageEdge, "")
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	const groupRef = "gp-88b17c7a88b17c7a88b17c7a88b17c7a"
+
+	t.Run("first attempt local prepErr skips failover and leaves member untouched", func(t *testing.T) {
+		origResolveModel := resolveModelConfig
+		t.Cleanup(func() { resolveModelConfig = origResolveModel })
+
+		primary := &imagePromptCaptureDriver{}
+		secondary := &imagePromptCaptureDriver{}
+		var resolveCalls atomic.Int32
+		resolveModelConfig = func(context.Context, *gorm.DB, string, entity.ModelType, string) (modelModule.ModelDriver, string, string, *modelModule.APIConfig, int, error) {
+			switch resolveCalls.Add(1) {
+			case 1:
+				return primary, "vlm-primary", "member-primary", &modelModule.APIConfig{}, 32768, nil
+			default:
+				return secondary, "vlm-secondary", "member-secondary", &modelModule.APIConfig{}, 8192, nil
+			}
+		}
+
+		// 4000x2000 exceeds the 3200 edge limit even at 32768 context, so
+		// prepareVisionPayloadForVLM invokes image.Decode and fails locally.
+		corruptedURI := corruptedPNGDataURI(t, 4000, 2000)
+		text, warnings := describeImage(
+			t.Context(), db, corruptedURI, "t1",
+			imageSwitchSetups(t, false)["image"],
+			map[string]any{"tenant_id": "t1"},
+			visionSettings{modelID: groupRef},
+		)
+		if text != "" {
+			t.Fatalf("text = %q, want empty on local prepErr", text)
+		}
+		if got := resolveCalls.Load(); got != 1 {
+			t.Fatalf("resolveModelConfig calls = %d, want 1 (local prepErr must not trigger gp- failover)", got)
+		}
+		if len(primary.captured) != 0 || len(secondary.captured) != 0 {
+			t.Fatalf("VLM must not be invoked on local prepErr: primary=%d secondary=%d", len(primary.captured), len(secondary.captured))
+		}
+		joined := strings.Join(warnings, "\n")
+		if !strings.Contains(joined, "decode for resize") {
+			t.Fatalf("warnings = %q, want local decode error", joined)
+		}
+		if strings.Contains(joined, "exhausted") {
+			t.Fatalf("warnings = %q, must not report group failover exhaustion on local prepErr", joined)
+		}
+	})
+
+	t.Run("retry local prepErr after transient failover does not flip second member", func(t *testing.T) {
+		origResolveModel := resolveModelConfig
+		t.Cleanup(func() { resolveModelConfig = origResolveModel })
+
+		primary := &failingImageVisionDriver{err: errors.New("API request failed with status 503: upstream unavailable")}
+		secondary := &imagePromptCaptureDriver{}
+		tertiary := &imagePromptCaptureDriver{}
+		var resolveCalls atomic.Int32
+		resolveModelConfig = func(context.Context, *gorm.DB, string, entity.ModelType, string) (modelModule.ModelDriver, string, string, *modelModule.APIConfig, int, error) {
+			switch resolveCalls.Add(1) {
+			case 1:
+				return primary, "vlm-32k", "member-32k", &modelModule.APIConfig{}, 32768, nil
+			case 2:
+				return secondary, "vlm-8k", "member-8k", &modelModule.APIConfig{}, 8192, nil
+			default:
+				return tertiary, "vlm-tertiary", "member-tertiary", &modelModule.APIConfig{}, 8192, nil
+			}
+		}
+
+		// 2400x2000 (4.8M px) passes 32768 without decoding, then requires resize
+		// on 8192 (2.4576M px) where the truncated body triggers local prepErr.
+		corruptedURI := corruptedPNGDataURI(t, 2400, 2000)
+		_, warnings := describeImage(
+			t.Context(), db, corruptedURI, "t1",
+			imageSwitchSetups(t, false)["image"],
+			map[string]any{"tenant_id": "t1"},
+			visionSettings{modelID: groupRef},
+		)
+		if got := resolveCalls.Load(); got != 2 {
+			t.Fatalf("resolveModelConfig calls = %d, want 2 (failover once from 32k to 8k, then stop on local prepErr)", got)
+		}
+		if primary.calls != 1 {
+			t.Fatalf("primary calls = %d, want 1", primary.calls)
+		}
+		if len(secondary.captured) != 0 || len(tertiary.captured) != 0 {
+			t.Fatalf("secondary/tertiary must not be invoked after local prepErr: secondary=%d tertiary=%d",
+				len(secondary.captured), len(tertiary.captured))
+		}
+		joined := strings.Join(warnings, "\n")
+		if !strings.Contains(joined, "decode for resize") {
+			t.Fatalf("warnings = %q, want local decode error", joined)
+		}
+		if strings.Contains(joined, "exhausted") {
+			t.Fatalf("warnings = %q, must not report group exhaustion after terminal local prepErr", joined)
+		}
+	})
 }

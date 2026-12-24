@@ -15,6 +15,7 @@ package tree
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -635,7 +636,11 @@ func summarizeTexts(ctx context.Context, deps common.Deps, llmID, systemText, us
 		attemptStart := time.Now()
 		resp, err := deps.Chat.Chat(ctx, req)
 		tookMS := time.Since(attemptStart).Milliseconds()
+		isLastAttempt := attempt+1 >= raptorMaxRetries
 		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				return "", err
+			}
 			if !rfcommon.IsTransientError(err) {
 				rfcommon.Warn("raptor: summarization permanent error, aborting retries",
 					zap.Int("attempt", attempt+1),
@@ -645,7 +650,11 @@ func summarizeTexts(ctx context.Context, deps common.Deps, llmID, systemText, us
 				return "", err
 			}
 			lastErr = err
-			rfcommon.Warn("raptor: summarization attempt failed, retrying",
+			msg := "raptor: summarization attempt failed, retrying"
+			if isLastAttempt {
+				msg = "raptor: summarization attempt failed"
+			}
+			rfcommon.Warn(msg,
 				zap.Int("attempt", attempt+1),
 				zap.Int("max_attempts", raptorMaxRetries),
 				zap.Int64("took_ms", tookMS),
@@ -655,7 +664,11 @@ func summarizeTexts(ctx context.Context, deps common.Deps, llmID, systemText, us
 		}
 		if resp == nil {
 			lastErr = fmt.Errorf("empty response")
-			rfcommon.Warn("raptor: summarization returned empty response, retrying",
+			msg := "raptor: summarization returned empty response, retrying"
+			if isLastAttempt {
+				msg = "raptor: summarization returned empty response"
+			}
+			rfcommon.Warn(msg,
 				zap.Int("attempt", attempt+1),
 				zap.Int("max_attempts", raptorMaxRetries),
 				zap.Int64("took_ms", tookMS),
@@ -676,7 +689,11 @@ func summarizeTexts(ctx context.Context, deps common.Deps, llmID, systemText, us
 		// Treat the "**ERROR**" marker as a retryable error.
 		if strings.Contains(content, "**ERROR**") {
 			lastErr = fmt.Errorf("provider returned **ERROR** marker")
-			rfcommon.Warn("raptor: summarization returned error marker, retrying",
+			msg := "raptor: summarization returned error marker, retrying"
+			if isLastAttempt {
+				msg = "raptor: summarization returned error marker"
+			}
+			rfcommon.Warn(msg,
 				zap.Int("attempt", attempt+1),
 				zap.Int("max_attempts", raptorMaxRetries),
 				zap.Int64("took_ms", tookMS),

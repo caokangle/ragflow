@@ -221,7 +221,6 @@ func (s *Scheduler) worker() {
 		s.mu.Unlock()
 
 		outcome := executeTask(task)
-		task.done <- outcome
 
 		s.mu.Lock()
 		s.activeWorkers--
@@ -229,12 +228,16 @@ func (s *Scheduler) worker() {
 		if dq.inFlight == 0 && dq.queued == 0 {
 			s.removeDocLocked(dq.docID)
 		}
-		if s.liveWorkers > s.desiredWorkers {
+		retire := s.liveWorkers > s.desiredWorkers
+		if retire {
 			s.liveWorkers--
-			s.mu.Unlock()
-			return
 		}
 		s.mu.Unlock()
+
+		task.done <- outcome
+		if retire {
+			return
+		}
 	}
 }
 
