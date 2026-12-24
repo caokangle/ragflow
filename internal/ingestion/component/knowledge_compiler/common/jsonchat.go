@@ -91,6 +91,7 @@ func genJSON(ctx context.Context, chat ChatInvoker, req ChatRequest, unmarshalFn
 		baseDelay = d
 	}
 	failureReporter := RetryFailureReporter{}
+	start := time.Now()
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		resp, err := chat.Chat(ctx, req)
 		if err != nil {
@@ -108,6 +109,12 @@ func genJSON(ctx context.Context, chat ChatInvoker, req ChatRequest, unmarshalFn
 		} else {
 			if repaired, repairErr := RepairJSONText(resp.Content); repairErr == nil {
 				if m, unmarshalErr := unmarshalFn(repaired); unmarshalErr == nil {
+					if attempt > 0 {
+						common.Info("knowledge_compiler: GenJSON recovered after retry",
+							zap.Int("attempts", attempt+1),
+							zap.Int64("total_ms", time.Since(start).Milliseconds()),
+						)
+					}
 					if message, ok := failureReporter.RecoveryMessage(attempt + 1); ok {
 						runtime.ReportProgressMessage(ctx, "Compiler", message)
 					}
@@ -121,6 +128,15 @@ func genJSON(ctx context.Context, chat ChatInvoker, req ChatRequest, unmarshalFn
 				candidates := jsonCandidates(resp.Content)
 				for _, candidate := range candidates {
 					if m, err := unmarshalFn(candidate); err == nil {
+						if attempt > 0 {
+							common.Info("knowledge_compiler: GenJSON recovered after retry",
+								zap.Int("attempts", attempt+1),
+								zap.Int64("total_ms", time.Since(start).Milliseconds()),
+							)
+						}
+						if message, ok := failureReporter.RecoveryMessage(attempt + 1); ok {
+							runtime.ReportProgressMessage(ctx, "Compiler", message)
+						}
 						return m, nil
 					}
 				}

@@ -2,6 +2,7 @@ package tree
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -544,6 +545,108 @@ func TestRewriteDuplicateTreeNamesCanceledSubmitterEarlyReturnIsRaceFree(t *test
 					t.Fatalf("products[%d] content = %q, want first line %q", i, p.Content, title)
 				}
 			}
+		}
+	})
+}
+
+type batchedRenameChat struct {
+	mu          sync.Mutex
+	reqs        []common.ChatRequest
+	batchCounts []int
+}
+
+func (c *batchedRenameChat) Chat(_ context.Context, req common.ChatRequest) (*common.ChatResponse, error) {
+	const marker = "Nodes: "
+	idx := strings.Index(req.UserPrompt, marker)
+	if idx < 0 {
+		return nil, fmt.Errorf("missing Nodes marker in prompt")
+	}
+	var items []struct {
+		ID          string `json:"id"`
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal([]byte(req.UserPrompt[idx+len(marker):]), &items); err != nil {
+		return nil, fmt.Errorf("unmarshal prompt items: %w", err)
+	}
+	c.mu.Lock()
+	batchIdx := len(c.reqs)
+	c.reqs = append(c.reqs, req)
+	c.batchCounts = append(c.batchCounts, len(items))
+	c.mu.Unlock()
+
+	out := make([]renameOut, len(items))
+	for i, it := range items {
+		out[i] = renameOut{
+			ID:   it.ID,
+			Name: fmt.Sprintf("Renamed B%d-%s", batchIdx, it.ID),
+		}
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return nil, err
+	}
+	return &common.ChatResponse{Content: string(raw)}, nil
+}
+
+func TestRewriteDuplicateTreeNames_DisableThinkingAndBatchesOver20(t *testing.T) {
+	t.Run("sets DisableThinking=true and honors node-level Thinking override", func(t *testing.T) {
+		chat := &batchedRenameChat{}
+		products := []common.Product{
+			summaryProduct("Dup", "desc A"),
+			summaryProduct("Dup", "desc B"),
+		}
+		rewriteDuplicateTreeNames(context.Background(), common.Deps{Chat: chat}, "llm-1", products)
+		if len(chat.reqs) != 1 || !chat.reqs[0].DisableThinking {
+			t.Fatalf("reqs = %+v, want 1 request with DisableThinking=true", chat.reqs)
+		}
+
+		enabled := true
+		overridden := &batchedRenameChat{}
+		wrapped := common.WithChatSettings(overridden, common.ChatSettings{Thinking: &enabled, ThinkingSet: true})
+		products2 := []common.Product{
+			summaryProduct("Dup", "desc A"),
+			summaryProduct("Dup", "desc B"),
+		}
+		rewriteDuplicateTreeNames(context.Background(), common.Deps{Chat: wrapped}, "llm-1", products2)
+		if len(overridden.reqs) != 1 || overridden.reqs[0].DisableThinking || overridden.reqs[0].Thinking == nil || !*overridden.reqs[0].Thinking {
+			t.Fatalf("node-level thinking=enabled must override DisableThinking: %+v", overridden.reqs)
+		}
+	})
+
+	t.Run("splits duplicate group with 45 items into 20+20+5 batches", func(t *testing.T) {
+		chat := &batchedRenameChat{}
+		products := make([]common.Product, 45)
+		for i := range products {
+			products[i] = summaryProduct("SameTitle", fmt.Sprintf("distinct body %d", i))
+		}
+		rewriteDuplicateTreeNames(context.Background(), common.Deps{Chat: chat}, "llm-1", products)
+
+		wantBatches := []int{20, 20, 5}
+		if len(chat.batchCounts) != len(wantBatches) {
+			t.Fatalf("LLM batch counts = %v, want %v", chat.batchCounts, wantBatches)
+		}
+		for i, want := range wantBatches {
+			if chat.batchCounts[i] != want {
+				t.Fatalf("batch[%d] size = %d, want %d (all=%v)", i, chat.batchCounts[i], want, chat.batchCounts)
+			}
+			if !chat.reqs[i].DisableThinking {
+				t.Fatalf("batch[%d] DisableThinking = false, want true", i)
+			}
+		}
+
+		seen := make(map[string]bool, len(products))
+		for i, p := range products {
+			title, _ := p.Meta["title"].(string)
+			wantBatch := i / 20
+			wantLocal := i % 20
+			wantTitle := fmt.Sprintf("Renamed B%d-%d", wantBatch, wantLocal)
+			if title != wantTitle {
+				t.Fatalf("products[%d] title = %q, want %q", i, title, wantTitle)
+			}
+			if seen[title] {
+				t.Fatalf("duplicate title %q", title)
+			}
+			seen[title] = true
 		}
 	})
 }

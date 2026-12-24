@@ -10,6 +10,10 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
+	"time"
+
+	"go.uber.org/zap"
 
 	"ragflow/internal/agent/runtime"
 	appcommon "ragflow/internal/common"
@@ -92,6 +96,7 @@ func structureBatchCap() int {
 //
 // It never writes ES; the downstream writer persists the returned products.
 func Run(ctx context.Context, deps common.Deps, param common.Param, inputs common.Inputs) (common.Outputs, error) {
+	runStart := time.Now()
 	parserConfig, _ := inputs.VariantSpecific["parser_config"].(map[string]any)
 	compileType := InferType(parserConfig)
 	if err := common.RequireCompilationFeature(string(compileType)); err != nil {
@@ -168,6 +173,7 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	remainingWindow.Base += mapWindow.Span
 	remainingWindow.Span -= mapWindow.Span
 	mapDone := mapWindow.WithPhase("batch:map").Counter(ctx, len(batches))
+	var entityLLMNanos, relationLLMNanos atomic.Int64
 	for i, batch := range batches {
 		i, batch := i, batch
 		jobs = append(jobs, func() error {
@@ -178,7 +184,9 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 				mapDone()
 				return nil
 			}
-			nodes, edges, err := extractHypergraph(ctx, deps, cfg, nodePrompt, edgePromptTmpl, packed)
+			nodes, edges, entityDur, relationDur, err := extractHypergraphTimed(ctx, deps, cfg, nodePrompt, edgePromptTmpl, packed)
+			entityLLMNanos.Add(int64(entityDur))
+			relationLLMNanos.Add(int64(relationDur))
 			if err != nil {
 				return err
 			}
@@ -226,6 +234,7 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 			embeddable++
 		}
 	}
+	embedStart := time.Now()
 	rowCount := 0
 	embedded := 0
 	for i, result := range extracted {
@@ -245,6 +254,7 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 		runtime.ReportProgressMessage(ctx, "Compiler", fmt.Sprintf(
 			"%s-template: embedded batch %d/%d (%d rows so far)", compileType, embedded, embeddable, rowCount))
 	}
+	embedMS := time.Since(embedStart).Milliseconds()
 	runtime.ReportProgressMessage(ctx, "Compiler", fmt.Sprintf(
 		"%s-template: deduplicating %d row(s)", compileType, rowCount))
 
@@ -252,6 +262,7 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	// ---- DEDUP ----
 	// Sequential in batch order so merge outcomes are deterministic and match
 	// _struct_local_dedup (which folds docs in list order)
+	dedupStart := time.Now()
 	srcField, tgtField := RelationMemberFields(cfg.ParserConfig)
 	decider := NewLLMMergeDecider(deps.Chat, llmID, deps.Embed, param.SimilarityThreshold)
 	decider.SetRelationMembers(srcField, tgtField)
@@ -272,13 +283,16 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	remainingWindow.Sub(2, 4).Report(ctx, 1)
 	stats := deduper.Stats()
 	prods := filterSelfLoopRelations(deduper.Rows())
+	dedupMS := time.Since(dedupStart).Milliseconds()
 	runtime.ReportProgressMessage(ctx, "Compiler", fmt.Sprintf(
 		"%s-template: dedup done: %d row(s), %d duplicate(s) dropped",
 		compileType, len(prods), stats.DuplicatesDropped))
 
 	// ---- KIND POST-PROCESSING ----
 	// Chain relations must form a strict linear chain.
+	var chainMS int64
 	if isChainKind(compileType) {
+		chainStart := time.Now()
 		chunksByID := make(map[string]string, len(inputs.Chunks))
 		for _, ch := range inputs.Chunks {
 			if id := ch.ID; id != "" {
@@ -286,6 +300,7 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 			}
 		}
 		prods = validateAndCorrectChain(ctx, deps, llmID, prods, chunksByID, compileType)
+		chainMS = time.Since(chainStart).Milliseconds()
 	}
 	prods = postprocessAdditionalKind(compileType, prods)
 
@@ -300,6 +315,19 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	// blob was removed: knowledge_graph_kwd="graph" is no longer a storage row,
 	// which also saves one embedding call per compile.)
 	products := append([]common.Product{}, prods...)
+	appcommon.Info("structure: stage breakdown",
+		zap.String("doc_id", docID),
+		zap.String("compile_type", string(compileType)),
+		zap.Int("chunks", len(inputs.Chunks)),
+		zap.Int("batches", len(batches)),
+		zap.Int("products", len(products)),
+		zap.Int64("entity_llm_ms", time.Duration(entityLLMNanos.Load()).Milliseconds()),
+		zap.Int64("relation_llm_ms", time.Duration(relationLLMNanos.Load()).Milliseconds()),
+		zap.Int64("embed_ms", embedMS),
+		zap.Int64("dedup_ms", dedupMS),
+		zap.Int64("chain_ms", chainMS),
+		zap.Int64("total_ms", time.Since(runStart).Milliseconds()),
+	)
 	runtime.ReportProgressMessage(ctx, "Compiler", fmt.Sprintf(
 		"%s-template: produced %d row(s)", compileType, len(products)))
 

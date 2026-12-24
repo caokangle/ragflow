@@ -32,6 +32,7 @@ import (
 	"ragflow/internal/agent/runtime"
 	"ragflow/internal/ingestion/component/globals"
 	"ragflow/internal/ingestion/component/knowledge_compiler/common"
+	"ragflow/internal/ingestion/knowledge_compile"
 	"ragflow/internal/ingestion/task/indexdoc"
 
 	"gorm.io/gorm"
@@ -1523,6 +1524,43 @@ func TestProductsToChunkDocs_WikiPageAndSectionRoles(t *testing.T) {
 	}
 	if sectionBody != section.Content {
 		t.Errorf("section content_with_weight = %q, want %q", sectionBody, section.Content)
+	}
+}
+
+func TestKnowledgeCompilerComponent_InjectsCompilerDocID(t *testing.T) {
+	installVariantTemplateResolver(t, "tree")
+	var seenDocID string
+	common.SetDepsResolver(func(ctx context.Context, tenantID, _, _ string) (common.Deps, error) {
+		seenDocID = knowledge_compile.CompilerDocIDFromContext(ctx)
+		return common.Deps{
+			Chat:     mockChat{},
+			Embed:    mockEmbedder{dim: 8},
+			TenantID: tenantID,
+		}, nil
+	})
+	t.Cleanup(func() { common.SetDepsResolver(nil) })
+
+	comp, err := NewKnowledgeCompilerComponent("Compiler", map[string]any{
+		"compilation_template_id": "tpl-tree",
+		"llm_id":                  "llm1",
+		"embedding_model":         "emb1",
+	})
+	if err != nil {
+		t.Fatalf("NewKnowledgeCompilerComponent: %v", err)
+	}
+	_, err = comp.Invoke(context.Background(), nil, map[string]any{
+		"tenant_id": "t1",
+		"kb_id":     "kb1",
+		"doc_id":    "doc-fair-42",
+		"chunks": []any{
+			map[string]any{"id": "c1", "text": "hello world"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	if seenDocID != "doc-fair-42" {
+		t.Fatalf("CompilerDocIDFromContext(ctx) = %q, want %q", seenDocID, "doc-fair-42")
 	}
 }
 

@@ -20,7 +20,7 @@ import (
 	"runtime"
 
 	"ragflow/internal/common"
-	"ragflow/internal/utility"
+	"ragflow/internal/ingestion/knowledge_compile/fairpool"
 )
 
 // CompilerJob is one unit of knowledge-compilation work (an I/O- or
@@ -29,25 +29,32 @@ import (
 // knowledge_compiler wiring) can pass plain []func() error slices without a cast.
 type CompilerJob = func() error
 
-// compilerPool is the process-wide bounded worker pool that drives cross-doc
-// concurrency for every knowledge-compilation stage: the DocEngine KNN pass in
-// processBatch, the LLM merge-decision batches inside DecideBatch, and the
-// merged-product writes/deletes. It mirrors internal/ingestion/component/
-// extractor.go's extractorPool: held globally so every Consumer invocation
-// shares one rate limiter instead of spinning up a pool per batch. The pool
-// only bounds concurrency (it is never StopWait'd), so concurrent processBatch
-// calls do not disturb each other — each call tracks completion with its own
-// WaitGroup + first-error collection.
+const defaultMinEmbedConcurrency = 8
+
+// compilerPool is the process-wide bounded fair scheduler that drives cross-doc
+// LLM and docengine concurrency for knowledge compilation. Per-document
+// Least-In-Flight / Round-Robin scheduling prevents a large document's queued
+// LLM work from head-of-line blocking small concurrent documents while keeping
+// 100% worker saturation when a single document compiles alone.
 //
-// The fixed size is the host vCPU count: the stages are docengine-bounded
-// (KNN / write / delete) or LLM-bounded (merge decisions) rather than
-// CPU-bounded, so the degree of useful parallelism is capped by the number of
-// available cores rather than by a hand-tuned constant.
-var compilerPool = utility.NewWorkerPool[CompilerJob, struct{}](
-	compilerConcurrency(),
-	compilerConcurrency()*4,
-	func(_ context.Context, j CompilerJob) (struct{}, error) { return struct{}{}, j() },
+// compilerEmbedPool physically isolates embedding batches from LLM traffic so
+// finished extractions do not queue behind slow LLM calls waiting to embed.
+var (
+	compilerPool      = fairpool.New("llm", compilerConcurrency())
+	compilerEmbedPool = fairpool.New("embed", compilerEmbedConcurrency(compilerConcurrency()))
 )
+
+// WithCompilerDocID attaches docID to ctx so compilerPool and compilerEmbedPool
+// schedule this document's work on its own fairness queue. When unset, each
+// batch/job call receives a unique fallback key.
+func WithCompilerDocID(ctx context.Context, docID string) context.Context {
+	return fairpool.WithDocID(ctx, docID)
+}
+
+// CompilerDocIDFromContext returns the document ID attached by WithCompilerDocID.
+func CompilerDocIDFromContext(ctx context.Context) string {
+	return fairpool.DocIDFromContext(ctx)
+}
 
 // kcCompileConcurrencyOverride returns the optional KC_COMPILE_CONCURRENCY
 // override (0 means off). common.GetEnvInt falls back to 0 on an unset or
@@ -60,9 +67,18 @@ func kcCompileConcurrencyOverride() int {
 	return v
 }
 
-// compilerConcurrency resolves the global pool size. It defaults to the host
-// vCPU count, overridable via KC_COMPILE_CONCURRENCY (mirroring the extractor
-// pool's EXTRACTOR_CONCURRENCY tuning knob).
+// kcEmbedConcurrencyOverride returns the optional KC_EMBED_CONCURRENCY
+// override (0 means off).
+func kcEmbedConcurrencyOverride() int {
+	v := common.GetEnvInt("KC_EMBED_CONCURRENCY", 0)
+	if v <= 0 {
+		return 0
+	}
+	return v
+}
+
+// compilerConcurrency resolves the global LLM pool size. It defaults to the
+// host vCPU count, overridable via KC_COMPILE_CONCURRENCY.
 func compilerConcurrency() int {
 	if v := kcCompileConcurrencyOverride(); v > 0 {
 		return v
@@ -74,72 +90,42 @@ func compilerConcurrency() int {
 	return n
 }
 
-// SetCompilerConcurrency overrides the global pool size at runtime (e.g. from
-// service init or tests).
+// compilerEmbedConcurrency resolves the dedicated embed pool size:
+// KC_EMBED_CONCURRENCY when explicitly set, otherwise max(base, 8).
+func compilerEmbedConcurrency(base int) int {
+	if v := kcEmbedConcurrencyOverride(); v > 0 {
+		return v
+	}
+	if base < defaultMinEmbedConcurrency {
+		return defaultMinEmbedConcurrency
+	}
+	return base
+}
+
+// SetCompilerConcurrency overrides the global compiler pool size at runtime
+// (e.g. from service init or tests). When KC_EMBED_CONCURRENCY is not
+// explicitly configured, compilerEmbedPool follows max(n, 8).
 func SetCompilerConcurrency(n int) {
-	if n > 0 {
-		compilerPool.Resize(n)
+	if n <= 0 {
+		return
+	}
+	compilerPool.Resize(n)
+	if kcEmbedConcurrencyOverride() == 0 {
+		compilerEmbedPool.Resize(max(n, defaultMinEmbedConcurrency))
 	}
 }
 
-// runCompilerJobs submits every job to the global pool and waits for all to
-// finish, returning the first non-nil error (if any). ctx cancellation aborts
-// outstanding jobs.
-//
-// No per-job goroutines are spun up: Submit is non-blocking until the pool's
-// input buffer fills (vCPU*4 deep), so we first collect one future per job and
-// then Wait on each in a second pass on the calling goroutine. This keeps the
-// fan-out bounded by the shared pool's worker count while avoiding len(jobs)
-// short-lived goroutines.
+// runCompilerJobs submits every job to the global LLM fair scheduler and waits
+// for all to finish, returning the first non-nil error (if any). ctx
+// cancellation immediately evicts still-queued tasks and returns ctx.Err().
 func runCompilerJobs(ctx context.Context, jobs []CompilerJob) error {
-	if len(jobs) == 0 {
-		return nil
-	}
-	futures := make([]utility.WorkerPoolFuture[CompilerJob, struct{}], 0, len(jobs))
-	var firstErr error
-	for _, j := range jobs {
-		f, err := compilerPool.Submit(ctx, j)
-		if err != nil {
-			// Pool stopped / ctx done before we could enqueue the rest:
-			// remember it and stop submitting; we still await what is queued.
-			if firstErr == nil {
-				firstErr = err
-			}
-			break
-		}
-		futures = append(futures, f)
-	}
-	for _, f := range futures {
-		res, werr := f.Wait(ctx)
-		if werr != nil {
-			// Wait returns the context error (not a result error) when ctx wins
-			// the select; surface it so callers don't see a clean nil while jobs
-			// are incomplete.
-			if firstErr == nil {
-				firstErr = werr
-			}
-			continue
-		}
-		if res.Err != nil && firstErr == nil {
-			firstErr = res.Err
-		}
-	}
-	return firstErr
+	return compilerPool.RunBatch(ctx, jobs)
 }
 
-// SubmitCompilerJob runs a single job on the global pool and waits for it,
-// returning its error. Used to inject bounded parallelism into lower-level
-// packages (e.g. structure.LLMMergeDecider) without creating an import cycle.
+// SubmitCompilerJob runs a single job on the global LLM fair scheduler and
+// waits for it, returning its error.
 func SubmitCompilerJob(ctx context.Context, fn CompilerJob) error {
-	f, err := compilerPool.Submit(ctx, fn)
-	if err != nil {
-		return err
-	}
-	res, werr := f.Wait(ctx)
-	if werr != nil {
-		return werr
-	}
-	return res.Err
+	return compilerPool.Submit(ctx, fn)
 }
 
 // CompilerBatchSubmitter is the fan-out contract injected into lower-level
@@ -149,8 +135,14 @@ func SubmitCompilerJob(ctx context.Context, fn CompilerJob) error {
 // (without StopWait-ing the global pool).
 type CompilerBatchSubmitter func(ctx context.Context, jobs []CompilerJob) error
 
-// SubmitCompilerJobs fans out a batch of jobs on the global pool and returns the
-// first error. This is the CompilerBatchSubmitter handed to variant packages.
+// SubmitCompilerJobs fans out a batch of jobs on the global LLM fair scheduler
+// and returns the first error.
 func SubmitCompilerJobs(ctx context.Context, jobs []CompilerJob) error {
 	return runCompilerJobs(ctx, jobs)
+}
+
+// SubmitCompilerEmbedJobs fans out a batch of embedding jobs on the dedicated
+// compilerEmbedPool, isolated from LLM traffic, and returns the first error.
+func SubmitCompilerEmbedJobs(ctx context.Context, jobs []CompilerJob) error {
+	return compilerEmbedPool.RunBatch(ctx, jobs)
 }

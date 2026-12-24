@@ -23,6 +23,7 @@ import (
 	"ragflow/internal/ingestion/component/knowledge_compiler/wiki"
 	"ragflow/internal/ingestion/component/progress"
 	"ragflow/internal/ingestion/component/schema"
+	"ragflow/internal/ingestion/knowledge_compile"
 	"ragflow/internal/tokenizer"
 
 	"go.uber.org/zap"
@@ -153,6 +154,9 @@ func (c *KnowledgeCompilerComponent) Invoke(ctx context.Context, db *gorm.DB, in
 	in, err := buildInputs(inputs, param)
 	if err != nil {
 		return nil, err
+	}
+	if in.DocID != "" {
+		ctx = knowledge_compile.WithCompilerDocID(ctx, in.DocID)
 	}
 
 	// Each spec compiles independently; products are stamped with the producing

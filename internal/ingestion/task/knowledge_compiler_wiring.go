@@ -1078,8 +1078,8 @@ func (e *kcEmbedder) Encode(ctx context.Context, texts []string) ([][]float32, e
 // internally. The batch size is resolved from the model's capability
 // (all_models.json batch_size, added by #17877/#17878) via
 // EmbeddingModel.ResolveBatchSize, which falls back to a conservative default.
-// Batches are fanned out on the shared compiler pool and concatenated back in
-// input order.
+// Batches are fanned out on the dedicated compiler embed pool and concatenated
+// back in input order.
 func kcEncodeBatches(ctx context.Context, mdl *models.EmbeddingModel, texts []string) ([][]float32, error) {
 	config := &models.EmbeddingConfig{}
 	batchSize := mdl.ResolveBatchSize()
@@ -1113,7 +1113,7 @@ func kcEncodeBatches(ctx context.Context, mdl *models.EmbeddingModel, texts []st
 			return nil
 		})
 	}
-	if err := knowledge_compile.SubmitCompilerJobs(ctx, jobs); err != nil {
+	if err := knowledge_compile.SubmitCompilerEmbedJobs(ctx, jobs); err != nil {
 		return nil, err
 	}
 	// Flatten in input order.

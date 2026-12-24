@@ -30,6 +30,15 @@ import (
 	"ragflow/internal/tokenizer"
 )
 
+type treeStageTimings struct {
+	chunkEmbedMS     int64
+	claimsExtractMS  int64
+	claimViewEmbedMS int64
+	clusterMS        int64
+	summaryLLMMS     int64
+	summaryEmbedMS   int64
+}
+
 // Run executes the tree variant.
 func Run(ctx context.Context, deps common.Deps, param common.Param, inputs common.Inputs) (common.Outputs, error) {
 	if deps.Embed == nil {
@@ -38,6 +47,7 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	if deps.Chat == nil {
 		return common.Outputs{}, fmt.Errorf("tree: chat model required")
 	}
+	runStart := time.Now()
 	docID := common.FirstNonEmpty(inputs.DocID, deps.DatasetID)
 	if docID == "" {
 		docID = "unknown"
@@ -54,7 +64,8 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	// directly from the source chunks.
 	var products []common.Product
 	var claimsByChunk map[string][]Claim
-	if err := buildTree(ctx, deps, llmID, tenantID, docID, inputs.Chunks, treeOrder, taskPrompt, param, &products, &claimsByChunk); err != nil {
+	var timings treeStageTimings
+	if err := buildTreeWithTimings(ctx, deps, llmID, tenantID, docID, inputs.Chunks, treeOrder, taskPrompt, param, &products, &claimsByChunk, &timings); err != nil {
 		return common.Outputs{}, err
 	}
 
@@ -64,7 +75,9 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	// the entity names and the relation endpoints, so two nodes sharing a
 	// title would render as one ambiguous node. Best-effort — a rewrite
 	// failure must not cost us the tree.
+	dupTitleStart := time.Now()
 	rewriteDuplicateTreeNames(ctx, deps, llmID, products)
+	dupTitleMS := time.Since(dupTitleStart).Milliseconds()
 	deps.Progress.Sub(3, 5).Report(ctx, 1)
 
 	// Project the RAPTOR tree onto the {entities, relations} structure-graph
@@ -74,20 +87,40 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	// document-structure /structure/graph endpoint can serve the tree. A failure
 	// here must not abort the whole tree compile — the summary nodes are already
 	// valid on their own — so it is best-effort and surfaced as a log.
+	graphStart := time.Now()
 	if graphProds, err := buildTreeGraph(ctx, deps, docID, products); err != nil {
 		rfcommon.Warn("tree: graph projection failed, continuing", zap.Error(err))
 	} else {
 		products = append(products, graphProds...)
 	}
+	graphMS := time.Since(graphStart).Milliseconds()
 
 	// Claims become their own searchable rows so global KNN can hit them
 	// directly instead of only reaching them through beam descent. Also
 	// best-effort: a failure here must not cost us the tree.
+	claimRowsStart := time.Now()
 	if claimProds, err := buildTreeClaimProducts(ctx, deps, docID, claimsByChunk, param.TemplateID); err != nil {
 		rfcommon.Warn("tree: claim rows failed, continuing", zap.Error(err))
 	} else {
 		products = append(products, claimProds...)
 	}
+	claimRowsMS := time.Since(claimRowsStart).Milliseconds()
+
+	rfcommon.Info("tree: stage breakdown",
+		zap.String("doc_id", docID),
+		zap.Int("chunks", len(inputs.Chunks)),
+		zap.Int("products", len(products)),
+		zap.Int64("chunk_embed_ms", timings.chunkEmbedMS),
+		zap.Int64("claims_extract_ms", timings.claimsExtractMS),
+		zap.Int64("claim_view_embed_ms", timings.claimViewEmbedMS),
+		zap.Int64("cluster_ms", timings.clusterMS),
+		zap.Int64("summary_llm_ms", timings.summaryLLMMS),
+		zap.Int64("summary_embed_ms", timings.summaryEmbedMS),
+		zap.Int64("dup_title_ms", dupTitleMS),
+		zap.Int64("graph_ms", graphMS),
+		zap.Int64("claim_rows_ms", claimRowsMS),
+		zap.Int64("total_ms", time.Since(runStart).Milliseconds()),
+	)
 
 	out := common.Outputs{
 		Products: products,
@@ -165,6 +198,10 @@ func resolveMaxErrors(param common.Param) int {
 // an out-param rather than a return value so buildTree keeps a single error
 // return for its existing callers.
 func buildTree(ctx context.Context, deps common.Deps, llmID, tenantID, docID string, chunks []common.Chunk, treeOrder int, taskPrompt string, param common.Param, products *[]common.Product, claimOut *map[string][]Claim) error {
+	return buildTreeWithTimings(ctx, deps, llmID, tenantID, docID, chunks, treeOrder, taskPrompt, param, products, claimOut, nil)
+}
+
+func buildTreeWithTimings(ctx context.Context, deps common.Deps, llmID, tenantID, docID string, chunks []common.Chunk, treeOrder int, taskPrompt string, param common.Param, products *[]common.Product, claimOut *map[string][]Claim, timings *treeStageTimings) error {
 	maxToken := resolveMaxToken(param)
 	maxErrors := resolveMaxErrors(param)
 	var errorCount atomic.Int64
@@ -178,7 +215,11 @@ func buildTree(ctx context.Context, deps common.Deps, llmID, tenantID, docID str
 	// pre-embedded, or some rows lack a vector).
 	embeddings := chunkVectors(chunks)
 	if !embeddingsReady(embeddings, len(texts)) {
+		t0 := time.Now()
 		vectors, err := deps.Embed.Encode(ctx, texts)
+		if timings != nil {
+			timings.chunkEmbedMS += time.Since(t0).Milliseconds()
+		}
 		if err != nil {
 			return err
 		}
@@ -196,8 +237,12 @@ func buildTree(ctx context.Context, deps common.Deps, llmID, tenantID, docID str
 	// section.
 	var claimsByChunk map[string][]Claim
 	if resolveExtractClaims(param) {
+		t0 := time.Now()
 		claimsByChunk = ExtractClaimsForChunks(ctx, deps, llmID, chunks,
 			ParseEvidenceGateMode(param.Extra["evidence_gate_mode"]), resolveClaimPrompt(param))
+		if timings != nil {
+			timings.claimsExtractMS += time.Since(t0).Milliseconds()
+		}
 		if len(claimsByChunk) > 0 {
 			rfcommon.Info("tree: extracted claims", zap.Int("chunks_with_claims", len(claimsByChunk)), zap.Int("chunks", len(chunks)))
 		}
@@ -230,7 +275,12 @@ func buildTree(ctx context.Context, deps common.Deps, llmID, tenantID, docID str
 			digests = append(digests, digest)
 		}
 		if len(digests) > 0 {
-			if claimVecs, err := deps.Embed.Encode(ctx, digests); err != nil {
+			t0 := time.Now()
+			claimVecs, err := deps.Embed.Encode(ctx, digests)
+			if timings != nil {
+				timings.claimViewEmbedMS += time.Since(t0).Milliseconds()
+			}
+			if err != nil {
 				rfcommon.Warn("tree: claim-view embedding failed, clustering on raw chunk vectors", zap.Error(err))
 			} else {
 				claimView := make(map[string][]float32, len(digestIDs))
@@ -256,7 +306,11 @@ func buildTree(ctx context.Context, deps common.Deps, llmID, tenantID, docID str
 		}
 	}
 
+	clusterT0 := time.Now()
 	labels, err := watershed(embeddings, treeOrder)
+	if timings != nil {
+		timings.clusterMS += time.Since(clusterT0).Milliseconds()
+	}
 	if err != nil {
 		return err
 	}
@@ -344,6 +398,7 @@ func buildTree(ctx context.Context, deps common.Deps, llmID, tenantID, docID str
 			return nil
 		}
 
+		waveLLMStart := time.Now()
 		var waveErr error
 		if len(currentLevel) == 1 {
 			waveErr = runOne(0)
@@ -356,6 +411,9 @@ func buildTree(ctx context.Context, deps common.Deps, llmID, tenantID, docID str
 				}
 			}
 			waveErr = runBatches(waveCtx, jobs)
+		}
+		if timings != nil {
+			timings.summaryLLMMS += time.Since(waveLLMStart).Milliseconds()
 		}
 		cancelWave()
 
@@ -384,8 +442,12 @@ func buildTree(ctx context.Context, deps common.Deps, llmID, tenantID, docID str
 
 		var embeddingsBatch [][]float32
 		if len(summaries) > 0 {
+			embedStart := time.Now()
 			var err error
 			embeddingsBatch, err = deps.Embed.Encode(ctx, summaries)
+			if timings != nil {
+				timings.summaryEmbedMS += time.Since(embedStart).Milliseconds()
+			}
 			if err != nil {
 				return err
 			}
@@ -442,7 +504,11 @@ func buildTree(ctx context.Context, deps common.Deps, llmID, tenantID, docID str
 			for _, pi := range task.pointIdxs {
 				subEmb = append(subEmb, embeddings[pi])
 			}
+			subClusterStart := time.Now()
 			subLabels, err := watershed(subEmb, treeOrder)
+			if timings != nil {
+				timings.clusterMS += time.Since(subClusterStart).Milliseconds()
+			}
 			if err != nil {
 				return err
 			}
@@ -484,16 +550,24 @@ func buildTree(ctx context.Context, deps common.Deps, llmID, tenantID, docID str
 		return nil
 	}
 	rootContent := buildClusterContent(topLevelTexts, allIndices(len(topLevelTexts)), deps.ModelContextLen, maxToken)
+	rootLLMStart := time.Now()
 	rootSummary, err := summarizeTexts(ctx, deps, llmID,
 		raptorSystemHelper+strings.Replace(taskPrompt, "{cluster_content}", rootContent, 1),
 		raptorTitleInstruction, maxToken)
+	if timings != nil {
+		timings.summaryLLMMS += time.Since(rootLLMStart).Milliseconds()
+	}
 	if err != nil {
 		// A failed root must not abort the whole tree: the legacy
 		// implementation drops the root node and returns the rest of the tree.
 		rfcommon.Warn("tree: root synthesis failed, skipping root node", zap.Error(err))
 		return nil
 	}
+	rootEmbedStart := time.Now()
 	embedding, err := deps.Embed.Encode(ctx, []string{rootSummary})
+	if timings != nil {
+		timings.summaryEmbedMS += time.Since(rootEmbedStart).Milliseconds()
+	}
 	if err != nil {
 		rfcommon.Warn("tree: root embedding failed, skipping root node", zap.Error(err))
 		return nil
@@ -540,6 +614,7 @@ func summarizeBackoff(ctx context.Context) time.Duration {
 
 func summarizeTexts(ctx context.Context, deps common.Deps, llmID, systemText, userText string, maxToken int) (string, error) {
 	userPrompt := fmt.Sprintf("%s Keep the summary concise and target approximately %d tokens.", userText, maxToken)
+	var lastErr error
 	for attempt := 0; attempt < raptorMaxRetries; attempt++ {
 		if attempt > 0 {
 			select {
@@ -553,9 +628,39 @@ func summarizeTexts(ctx context.Context, deps common.Deps, llmID, systemText, us
 			SystemPrompt:    systemText,
 			UserPrompt:      userPrompt,
 			DisableThinking: true,
+			// Outer raptorMaxRetries owns transient retries so provider-level
+			// retries do not multiply into 3x6=18 nested attempts.
+			DisableRetry: true,
 		}
+		attemptStart := time.Now()
 		resp, err := deps.Chat.Chat(ctx, req)
+		tookMS := time.Since(attemptStart).Milliseconds()
 		if err != nil {
+			if !rfcommon.IsTransientError(err) {
+				rfcommon.Warn("raptor: summarization permanent error, aborting retries",
+					zap.Int("attempt", attempt+1),
+					zap.Int64("took_ms", tookMS),
+					zap.Error(err),
+				)
+				return "", err
+			}
+			lastErr = err
+			rfcommon.Warn("raptor: summarization attempt failed, retrying",
+				zap.Int("attempt", attempt+1),
+				zap.Int("max_attempts", raptorMaxRetries),
+				zap.Int64("took_ms", tookMS),
+				zap.Error(err),
+			)
+			continue
+		}
+		if resp == nil {
+			lastErr = fmt.Errorf("empty response")
+			rfcommon.Warn("raptor: summarization returned empty response, retrying",
+				zap.Int("attempt", attempt+1),
+				zap.Int("max_attempts", raptorMaxRetries),
+				zap.Int64("took_ms", tookMS),
+				zap.Error(lastErr),
+			)
 			continue
 		}
 		content := resp.Content
@@ -570,11 +675,21 @@ func summarizeTexts(ctx context.Context, deps common.Deps, llmID, systemText, us
 		}
 		// Treat the "**ERROR**" marker as a retryable error.
 		if strings.Contains(content, "**ERROR**") {
+			lastErr = fmt.Errorf("provider returned **ERROR** marker")
+			rfcommon.Warn("raptor: summarization returned error marker, retrying",
+				zap.Int("attempt", attempt+1),
+				zap.Int("max_attempts", raptorMaxRetries),
+				zap.Int64("took_ms", tookMS),
+				zap.Error(lastErr),
+			)
 			continue
 		}
 		// Strip model truncation notices.
 		content = raptorTruncationMarkerRE.ReplaceAllString(content, "")
 		return strings.TrimSpace(content), nil
+	}
+	if lastErr != nil {
+		return "", fmt.Errorf("raptor: summarization failed after %d attempts: %w", raptorMaxRetries, lastErr)
 	}
 	return "", fmt.Errorf("raptor: summarization failed after %d attempts", raptorMaxRetries)
 }

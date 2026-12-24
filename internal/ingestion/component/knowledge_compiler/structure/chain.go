@@ -271,7 +271,11 @@ func chainCorrectBatch(ctx context.Context, deps common.Deps, llmID string, kind
 	user = strings.ReplaceAll(user, "{source_chunks_text}", strings.TrimSpace(sourceText.String()))
 
 	res, err := common.GenJSON(ctx, deps.Chat, common.ChatRequest{
-		LLMID: llmID, SystemPrompt: chainCorrectionSystem, UserPrompt: user, Temperature: &chainJudgeTemperature,
+		LLMID:           llmID,
+		SystemPrompt:    chainCorrectionSystem,
+		UserPrompt:      user,
+		Temperature:     &chainJudgeTemperature,
+		DisableThinking: true,
 	})
 	if err != nil {
 		return batchKeep // fail open

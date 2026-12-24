@@ -147,3 +147,58 @@ func rowIDs(rows []common.Product) []string {
 	}
 	return out
 }
+
+type captureReqChat struct {
+	reqs  []common.ChatRequest
+	reply string
+}
+
+func (c *captureReqChat) Chat(_ context.Context, req common.ChatRequest) (*common.ChatResponse, error) {
+	c.reqs = append(c.reqs, req)
+	return &common.ChatResponse{Content: c.reply}, nil
+}
+
+func TestDisableThinkingDefaultsAndOverride_MergeAndChain(t *testing.T) {
+	t.Run("mergePairsBatch sets DisableThinking=true and honors Thinking override", func(t *testing.T) {
+		chat := &captureReqChat{reply: `{"pairs":[{"index":0,"duplicated":false}]}`}
+		pairs := []MergePairInput{{Index: 0, Existing: `{"name":"A"}`, Incoming: `{"name":"B"}`}}
+		if _, err := mergePairsBatch(context.Background(), chat, "llm-1", pairs); err != nil {
+			t.Fatalf("mergePairsBatch: %v", err)
+		}
+		if len(chat.reqs) != 1 || !chat.reqs[0].DisableThinking {
+			t.Fatalf("mergePairsBatch reqs = %+v, want DisableThinking=true", chat.reqs)
+		}
+
+		enabled := true
+		overridden := &captureReqChat{reply: `{"pairs":[{"index":0,"duplicated":false}]}`}
+		wrapped := common.WithChatSettings(overridden, common.ChatSettings{Thinking: &enabled, ThinkingSet: true})
+		if _, err := mergePairsBatch(context.Background(), wrapped, "llm-1", pairs); err != nil {
+			t.Fatalf("mergePairsBatch with override: %v", err)
+		}
+		if len(overridden.reqs) != 1 || overridden.reqs[0].DisableThinking || overridden.reqs[0].Thinking == nil || !*overridden.reqs[0].Thinking {
+			t.Fatalf("node-level thinking=enabled must override DisableThinking: %+v", overridden.reqs)
+		}
+	})
+
+	t.Run("mergePair sets DisableThinking=true", func(t *testing.T) {
+		chat := &captureReqChat{reply: `{"duplicated":false}`}
+		if _, err := mergePair(context.Background(), chat, "llm-1", `{"name":"A"}`, `{"name":"B"}`); err != nil {
+			t.Fatalf("mergePair: %v", err)
+		}
+		if len(chat.reqs) != 1 || !chat.reqs[0].DisableThinking {
+			t.Fatalf("mergePair reqs = %+v, want DisableThinking=true", chat.reqs)
+		}
+	})
+
+	t.Run("chainCorrectBatch sets DisableThinking=true", func(t *testing.T) {
+		chat := &captureReqChat{reply: `{"keep":[{"from":"Alpha","to":"Beta"}]}`}
+		rows := []common.Product{
+			relRow("r-ab", "Alpha", "Beta"),
+			relRow("r-ag", "Alpha", "Gamma"),
+		}
+		_ = validateAndCorrectChain(context.Background(), common.Deps{Chat: chat}, "llm-1", rows, map[string]string{"c1": "Alpha links Beta"}, TypeList)
+		if len(chat.reqs) != 1 || !chat.reqs[0].DisableThinking {
+			t.Fatalf("chainCorrectBatch reqs = %+v, want DisableThinking=true", chat.reqs)
+		}
+	})
+}

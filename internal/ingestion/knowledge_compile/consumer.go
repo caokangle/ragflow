@@ -1363,10 +1363,11 @@ func rewriteMergedWikiPages(ctx context.Context, tenant string, pages []kccommon
 				kccommon.MetaString(page.Meta, "summary"),
 				page.Content)
 			response, err := deps.Chat.Chat(ctx, kccommon.ChatRequest{
-				LLMID:        defaultLLMID,
-				SystemPrompt: wikiPageRewriteSystemPrompt,
-				UserPrompt:   prompt,
-				Temperature:  floatPtr(0.1),
+				LLMID:           defaultLLMID,
+				SystemPrompt:    wikiPageRewriteSystemPrompt,
+				UserPrompt:      prompt,
+				Temperature:     floatPtr(0.1),
+				DisableThinking: true,
 			})
 			if err != nil {
 				return fmt.Errorf("rewrite Wiki page %q: %w", kccommon.MetaString(page.Meta, "slug"), err)

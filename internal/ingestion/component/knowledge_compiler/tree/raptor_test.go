@@ -434,3 +434,57 @@ func TestBuildTreeEmbedCountMismatchReturnsError(t *testing.T) {
 		t.Fatalf("expected embedding count mismatch error, got %v", err)
 	}
 }
+
+func TestSummarizeTexts_DisablesNestedRetryAndStopsOnPermanentError(t *testing.T) {
+	t.Run("transient error retries at most raptorMaxRetries with DisableRetry=true", func(t *testing.T) {
+		f := &fakeChat{
+			errs: []error{
+				errors.New("API request failed with status 503: unavailable"),
+				errors.New("API request failed with status 503: unavailable"),
+				errors.New("API request failed with status 503: unavailable"),
+				errors.New("API request failed with status 503: unavailable"),
+			},
+		}
+		ctx := common.WithRetryDelay(context.Background(), time.Millisecond)
+		if _, err := summarizeTexts(ctx, depsWithChat(f), "llm", "sys", "user", 512); err == nil {
+			t.Fatal("expected error after exhausting transient retries")
+		}
+		if f.calls != raptorMaxRetries {
+			t.Fatalf("calls = %d, want %d", f.calls, raptorMaxRetries)
+		}
+		if !f.lastReq.DisableRetry {
+			t.Fatal("summarizeTexts must set DisableRetry=true to prevent 3x6 nested retries")
+		}
+		if !f.lastReq.DisableThinking {
+			t.Fatal("summarizeTexts must set DisableThinking=true by default")
+		}
+	})
+
+	t.Run("permanent error stops immediately after 1 attempt", func(t *testing.T) {
+		f := &fakeChat{
+			errs: []error{
+				errors.New("API request failed with status 400: context_length_exceeded"),
+			},
+		}
+		ctx := common.WithRetryDelay(context.Background(), time.Millisecond)
+		if _, err := summarizeTexts(ctx, depsWithChat(f), "llm", "sys", "user", 512); err == nil {
+			t.Fatal("expected permanent error")
+		}
+		if f.calls != 1 {
+			t.Fatalf("calls = %d, want 1 (no retry on permanent 400 error)", f.calls)
+		}
+	})
+
+	t.Run("context canceled stops immediately after 1 attempt", func(t *testing.T) {
+		f := &fakeChat{
+			errs: []error{context.Canceled},
+		}
+		ctx := common.WithRetryDelay(context.Background(), time.Millisecond)
+		if _, err := summarizeTexts(ctx, depsWithChat(f), "llm", "sys", "user", 512); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if f.calls != 1 {
+			t.Fatalf("calls = %d, want 1 (no retry on context.Canceled)", f.calls)
+		}
+	})
+}

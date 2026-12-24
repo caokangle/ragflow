@@ -188,10 +188,51 @@ type renameOut struct {
 	Name string `json:"name"`
 }
 
+const duplicateTitleBatchSize = 20
+
 // fetchTitleGroupRewrites asks the LLM for one distinct title per member of a
 // duplicate-title group and returns a slice aligned with descriptions (empty
-// entries keep the existing title).
+// entries keep the existing title). Groups larger than duplicateTitleBatchSize
+// are split into batches of 20 items so one oversized prompt does not overflow
+// output budgets or stall the call.
 func fetchTitleGroupRewrites(ctx context.Context, deps common.Deps, llmID, title string, descriptions []string) ([]string, error) {
+	if len(descriptions) <= duplicateTitleBatchSize {
+		return fetchTitleBatchRewrites(ctx, deps, llmID, title, descriptions)
+	}
+	resolved := make([]string, len(descriptions))
+	var firstErr error
+	succeeded := 0
+	for start := 0; start < len(descriptions); start += duplicateTitleBatchSize {
+		if err := ctx.Err(); err != nil {
+			if succeeded == 0 {
+				return nil, err
+			}
+			break
+		}
+		end := min(start+duplicateTitleBatchSize, len(descriptions))
+		batchRewrites, err := fetchTitleBatchRewrites(ctx, deps, llmID, title, descriptions[start:end])
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			rfcommon.Warn("tree: duplicate title batch rewrite failed, keeping batch titles",
+				zap.String("title", title),
+				zap.Int("batch_start", start),
+				zap.Int("batch_size", end-start),
+				zap.Error(err),
+			)
+			continue
+		}
+		succeeded++
+		copy(resolved[start:end], batchRewrites)
+	}
+	if succeeded == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+	return resolved, nil
+}
+
+func fetchTitleBatchRewrites(ctx context.Context, deps common.Deps, llmID, title string, descriptions []string) ([]string, error) {
 	type renameItem struct {
 		ID          string `json:"id"`
 		Description string `json:"description"`
@@ -216,10 +257,11 @@ func fetchTitleGroupRewrites(ctx context.Context, deps common.Deps, llmID, title
 	// The reply is a top-level array, so JSON object mode would ask the model
 	// for a shape this parser rejects.
 	req := common.ChatRequest{
-		LLMID:        llmID,
-		SystemPrompt: "You rename duplicate tree node titles for display.",
-		UserPrompt:   prompt,
-		Temperature:  &temp,
+		LLMID:           llmID,
+		SystemPrompt:    "You rename duplicate tree node titles for display.",
+		UserPrompt:      prompt,
+		Temperature:     &temp,
+		DisableThinking: true,
 	}
 	resp, err := deps.Chat.Chat(ctx, req)
 	if err != nil {

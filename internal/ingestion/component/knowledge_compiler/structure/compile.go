@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"ragflow/internal/ingestion/component/knowledge_compiler/common"
 )
@@ -53,10 +54,17 @@ func chatRequest(llmID, systemPrompt, userPrompt string) common.ChatRequest {
 // stage-1 entities via the {known_nodes} placeholder. The two stages within
 // one batch are strictly sequential; batches parallelise at the caller.
 func extractHypergraph(ctx context.Context, deps common.Deps, cfg CompileConfig, nodePrompt, edgePromptTmpl, packedText string) (nodes, edges []map[string]any, err error) {
+	nodes, edges, _, _, err = extractHypergraphTimed(ctx, deps, cfg, nodePrompt, edgePromptTmpl, packedText)
+	return nodes, edges, err
+}
+
+func extractHypergraphTimed(ctx context.Context, deps common.Deps, cfg CompileConfig, nodePrompt, edgePromptTmpl, packedText string) (nodes, edges []map[string]any, entityDur, relationDur time.Duration, err error) {
 	user := UserPrompt(packedText)
+	entityStart := time.Now()
 	nodeRaw, err := common.GenJSONOrArray(ctx, deps.Chat, chatRequest(cfg.LLMID, nodePrompt, user))
+	entityDur = time.Since(entityStart)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, entityDur, 0, err
 	}
 	nodes = unwrapItems(nodeRaw, entityItemFallbackKeys...)
 
@@ -78,17 +86,19 @@ func extractHypergraph(ctx context.Context, deps common.Deps, cfg CompileConfig,
 	// Relations can only reference entities from this batch. If entity extraction
 	// returned nothing, skip the second LLM call and avoid creating orphan edges.
 	if len(known) == 0 {
-		return nodes, nil, nil
+		return nodes, nil, entityDur, 0, nil
 	}
 
 	if strings.TrimSpace(edgePromptTmpl) == "" {
-		return nodes, nil, nil
+		return nodes, nil, entityDur, 0, nil
 	}
+	relStart := time.Now()
 	edgeRaw, err := common.GenJSONOrArray(ctx, deps.Chat, chatRequest(cfg.LLMID, fillKnownNodes(edgePromptTmpl, known), EdgeUserPrompt(packedText)))
+	relationDur = time.Since(relStart)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, entityDur, relationDur, err
 	}
-	return nodes, unwrapItems(edgeRaw, relationItemFallbackKeys...), nil
+	return nodes, unwrapItems(edgeRaw, relationItemFallbackKeys...), entityDur, relationDur, nil
 }
 
 // Shared endpoint and relation-type aliases used across extraction, row building, and merge passes.

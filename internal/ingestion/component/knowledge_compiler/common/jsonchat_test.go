@@ -154,3 +154,45 @@ func TestGenJSONOrArray_AcceptsTopLevelArray(t *testing.T) {
 		t.Fatalf("expected items array, got %#v", got)
 	}
 }
+
+type flakyTransientChatInvoker struct {
+	mu         sync.Mutex
+	calls      int
+	failFirstN int
+	err        error
+	reply      string
+	lastReq    ChatRequest
+}
+
+func (f *flakyTransientChatInvoker) Chat(_ context.Context, req ChatRequest) (*ChatResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.lastReq = req
+	if f.calls <= f.failFirstN {
+		return nil, f.err
+	}
+	return &ChatResponse{Content: f.reply}, nil
+}
+
+func TestGenJSON_RecoveryAfterTransientRetry(t *testing.T) {
+	ctx := WithRetryDelay(t.Context(), time.Millisecond)
+	inv := &flakyTransientChatInvoker{
+		failFirstN: 2,
+		err:        errors.New("API request failed with status 503: upstream busy"),
+		reply:      `{"ok": true}`,
+	}
+	got, err := GenJSON(ctx, inv, ChatRequest{}, 3)
+	if err != nil {
+		t.Fatalf("GenJSON recovery failed: %v", err)
+	}
+	if inv.calls != 3 {
+		t.Fatalf("calls = %d, want 3 (2 failures + 1 recovery)", inv.calls)
+	}
+	if !inv.lastReq.DisableRetry {
+		t.Fatal("GenJSON must set DisableRetry=true on inner ChatRequest")
+	}
+	if okVal, _ := got["ok"].(bool); !okVal {
+		t.Fatalf("unexpected decoded map: %#v", got)
+	}
+}

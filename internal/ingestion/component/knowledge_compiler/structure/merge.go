@@ -482,10 +482,11 @@ func mergePairsBatch(ctx context.Context, chat common.ChatInvoker, llmID string,
 		b.WriteString(fmt.Sprintf("Pair %d:\nItem A (existing):\n%s\n\nItem B (incoming):\n%s\n\n", p.Index, p.Existing, p.Incoming))
 	}
 	res, err := common.GenJSON(ctx, chat, common.ChatRequest{
-		LLMID:        llmID,
-		SystemPrompt: mergeSystemPrompt + "\n\n" + batchMergeDecisionInstruction,
-		UserPrompt:   b.String(),
-		Temperature:  &mergeJudgeTemperature,
+		LLMID:           llmID,
+		SystemPrompt:    mergeSystemPrompt + "\n\n" + batchMergeDecisionInstruction,
+		UserPrompt:      b.String(),
+		Temperature:     &mergeJudgeTemperature,
+		DisableThinking: true,
 	})
 	if err != nil {
 		return nil, err
@@ -553,10 +554,11 @@ func mergePair(ctx context.Context, chat common.ChatInvoker, llmID, existingCont
 		return nil, nil
 	}
 	res, err := common.GenJSON(ctx, chat, common.ChatRequest{
-		LLMID:        llmID,
-		SystemPrompt: mergeSystemPrompt + "\n\n" + mergeDecisionInstruction,
-		UserPrompt:   fmt.Sprintf(mergeUserPrompt, payloadJSON(existingPayload), payloadJSON(incomingPayload)),
-		Temperature:  &mergeJudgeTemperature,
+		LLMID:           llmID,
+		SystemPrompt:    mergeSystemPrompt + "\n\n" + mergeDecisionInstruction,
+		UserPrompt:      fmt.Sprintf(mergeUserPrompt, payloadJSON(existingPayload), payloadJSON(incomingPayload)),
+		Temperature:     &mergeJudgeTemperature,
+		DisableThinking: true,
 	})
 	if err != nil {
 		return nil, err
