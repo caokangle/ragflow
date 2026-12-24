@@ -26,10 +26,16 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
+
 	"ragflow/internal/agent/runtime"
+	clog "ragflow/internal/common"
 	"ragflow/internal/ingestion/component/globals"
 	"ragflow/internal/ingestion/component/knowledge_compiler/common"
 	"ragflow/internal/ingestion/knowledge_compile"
@@ -1562,6 +1568,331 @@ func TestKnowledgeCompilerComponent_InjectsCompilerDocID(t *testing.T) {
 	if seenDocID != "doc-fair-42" {
 		t.Fatalf("CompilerDocIDFromContext(ctx) = %q, want %q", seenDocID, "doc-fair-42")
 	}
+}
+
+func TestKnowledgeCompiler_SkipFileTypesAndMinChunks(t *testing.T) {
+	makeChunks := func(n int) []any {
+		chunks := make([]any, 0, n)
+		for i := range n {
+			chunks = append(chunks, map[string]any{
+				"id":           fmt.Sprintf("c%d", i+1),
+				"text":         fmt.Sprintf("Alpha row %d linked to Beta", i+1),
+				"doc_type_kwd": "table",
+			})
+		}
+		return chunks
+	}
+
+	t.Run("unset KC_SKIP_FILE_TYPES preserves normal compilation for xlsx", func(t *testing.T) {
+		t.Setenv(clog.EnvKCSkipFileTypes, "")
+		t.Setenv(clog.EnvKCSkipMinChunks, "")
+		installVariantTemplateResolver(t, "structure")
+
+		var depsCalls atomic.Int32
+		common.SetDepsResolver(func(_ context.Context, tenantID, _, _ string) (common.Deps, error) {
+			depsCalls.Add(1)
+			return common.Deps{Chat: mockChat{}, Embed: mockEmbedder{dim: 8}, TenantID: tenantID}, nil
+		})
+		t.Cleanup(func() { common.SetDepsResolver(nil) })
+
+		comp, err := NewKnowledgeCompilerComponent("Compiler", map[string]any{
+			"compilation_template_id": "tpl-structure",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := runtime.WithState(context.Background(), runtime.NewCanvasState("run-1", "sess-1"))
+		globals.SeedIngestionGlobals(ctx, map[string]any{
+			"name":      "ledger.xlsx",
+			"file_type": "xlsx",
+			"doc_id":    "doc-xlsx-default",
+			"tenant_id": "t1",
+			"kb_id":     "kb1",
+		})
+
+		out, err := comp.Invoke(ctx, nil, map[string]any{
+			"chunks":        makeChunks(2),
+			"parser_config": graphParserConfig(),
+		})
+		if err != nil {
+			t.Fatalf("Invoke: %v", err)
+		}
+		if depsCalls.Load() == 0 {
+			t.Fatal("expected normal compilation when KC_SKIP_FILE_TYPES is unset")
+		}
+		chunks, _ := out["chunks"].([]any)
+		if len(chunks) <= 2 {
+			t.Fatalf("len(chunks) = %d, want > 2 (compiled products merged)", len(chunks))
+		}
+	})
+
+	t.Run("skips xlsx, XLS, and csv with zero deps/LLM/embed calls and preserves all chunks including XLSX VLM image chunks", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			envVal       string
+			globalName   string
+			globalType   string
+			inputName    string
+			inputType    string
+			wantFileType string
+		}{
+			{
+				name:         "xlsx via globals",
+				envVal:       "xlsx,xls,csv",
+				globalName:   "budget_2026.xlsx",
+				globalType:   "xlsx",
+				wantFileType: "xlsx",
+			},
+			{
+				name:         "uppercase XLS via filename only with spaces and dots in env",
+				envVal:       " .XLSX , .XLS , CSV ",
+				globalName:   "Q4_DETAILS.XLS",
+				wantFileType: "xls",
+			},
+			{
+				name:         "csv via inputs fallback",
+				envVal:       "xlsx,xls,csv",
+				inputName:    "transactions.csv",
+				wantFileType: "csv",
+			},
+			{
+				name:         "extensionless name matched via parser-detected file_type in globals",
+				envVal:       "xlsx,xls,csv",
+				globalName:   "sheet_without_ext",
+				globalType:   "xlsx",
+				wantFileType: "xlsx",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv(clog.EnvKCSkipFileTypes, tc.envVal)
+				t.Setenv(clog.EnvKCSkipMinChunks, "")
+				installVariantTemplateResolver(t, "structure")
+
+				var depsCalls atomic.Int32
+				common.SetDepsResolver(func(context.Context, string, string, string) (common.Deps, error) {
+					depsCalls.Add(1)
+					return common.Deps{}, errors.New("ResolveDeps must not be called when skipped")
+				})
+				t.Cleanup(func() { common.SetDepsResolver(nil) })
+
+				origLogger := clog.Logger
+				obsCore, logs := observer.New(zapcore.InfoLevel)
+				clog.Logger = zap.New(obsCore)
+				t.Cleanup(func() { clog.Logger = origLogger })
+
+				comp, err := NewKnowledgeCompilerComponent("Compiler", map[string]any{
+					"compilation_template_id": "tpl-structure",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				fractions := &compilerFractions{}
+				ctx := runtime.WithState(context.Background(), runtime.NewCanvasState("run-skip", "sess-skip"))
+				ctx = fractions.context(ctx, t)
+				globals.SeedIngestionGlobals(ctx, map[string]any{
+					"name":      tc.globalName,
+					"file_type": tc.globalType,
+					"doc_id":    "doc-tabular-1",
+					"tenant_id": "t1",
+					"kb_id":     "kb1",
+				})
+
+				// Mix of spreadsheet table chunks and an XLSX embedded-image VLM chunk.
+				origChunks := []map[string]any{
+					{"id": "row-1", "text": "<table><tr><td>SKU</td><td>Qty</td></tr></table>", "doc_type_kwd": "table"},
+					{"id": "img-1", "text": "Embedded chart showing Q4 growth", "doc_type_kwd": "image", "image_id": "img-obj-1"},
+					{"id": "row-2", "text": "<table><tr><td>A1</td><td>100</td></tr></table>", "doc_type_kwd": "table"},
+				}
+				inputs := map[string]any{
+					"chunks":    origChunks,
+					"tenant_id": "t1",
+					"kb_id":     "kb1",
+				}
+				if tc.inputName != "" {
+					inputs["name"] = tc.inputName
+				}
+				if tc.inputType != "" {
+					inputs["file_type"] = tc.inputType
+				}
+
+				out, err := comp.Invoke(ctx, nil, inputs)
+				if err != nil {
+					t.Fatalf("Invoke skipped tabular file: %v", err)
+				}
+				if got := depsCalls.Load(); got != 0 {
+					t.Fatalf("ResolveDeps calls = %d, want 0", got)
+				}
+
+				gotChunks, ok := out["chunks"].([]any)
+				if !ok {
+					t.Fatalf("out[chunks] = %T, want []any", out["chunks"])
+				}
+				if len(gotChunks) != len(origChunks) {
+					t.Fatalf("len(out[chunks]) = %d, want %d (exact pass-through)", len(gotChunks), len(origChunks))
+				}
+				for i, want := range origChunks {
+					gotMap, ok := gotChunks[i].(map[string]any)
+					if !ok {
+						t.Fatalf("chunk[%d] = %T, want map[string]any", i, gotChunks[i])
+					}
+					if gotMap["id"] != want["id"] || gotMap["text"] != want["text"] || gotMap["doc_type_kwd"] != want["doc_type_kwd"] {
+						t.Fatalf("chunk[%d] = %#v, want %#v", i, gotMap, want)
+					}
+					if _, hasCompile := gotMap["compile_kwd"]; hasCompile {
+						t.Fatalf("skipped output must not contain compile_kwd: %#v", gotMap)
+					}
+				}
+				if out["tenant_id"] != "t1" || out["kb_id"] != "kb1" {
+					t.Fatalf("pass-through envelope broken: tenant_id=%v kb_id=%v", out["tenant_id"], out["kb_id"])
+				}
+				for _, absent := range []string{"wiki_affected_slugs", "wiki_removed_slugs", "wiki_active_map_states"} {
+					if _, exists := out[absent]; exists {
+						t.Fatalf("skipped output must not emit %q", absent)
+					}
+				}
+				vals := fractions.snapshot()
+				if len(vals) == 0 || vals[len(vals)-1] != 1 {
+					t.Fatalf("progress fractions = %v, want terminal 1.0", vals)
+				}
+
+				entries := logs.FilterMessage("knowledge_compiler: skipped by KC_SKIP_FILE_TYPES").All()
+				if len(entries) != 1 {
+					t.Fatalf("expected 1 skip info log, got %d", len(entries))
+				}
+				fields := entries[0].ContextMap()
+				if fields["doc_id"] != "doc-tabular-1" || fields["file_type"] != tc.wantFileType {
+					t.Fatalf("skip log fields = %#v, want doc_id=doc-tabular-1 file_type=%s", fields, tc.wantFileType)
+				}
+				if got, ok := fields["chunks"].(int64); !ok || got != 3 {
+					t.Fatalf("skip log chunks = %#v, want 3", fields["chunks"])
+				}
+				if got, ok := fields["min_chunks"].(int64); !ok || got != 0 {
+					t.Fatalf("skip log min_chunks = %#v, want 0", fields["min_chunks"])
+				}
+			})
+		}
+	})
+
+	t.Run("never skips non-tabular documents under KC_SKIP_FILE_TYPES=xlsx,xls,csv", func(t *testing.T) {
+		t.Setenv(clog.EnvKCSkipFileTypes, "xlsx,xls,csv")
+		t.Setenv(clog.EnvKCSkipMinChunks, "")
+		installVariantTemplateResolver(t, "structure")
+
+		cases := []struct {
+			name     string
+			fileName string
+			fileType string
+		}{
+			{"pdf", "spec.pdf", "pdf"},
+			{"docx", "manual.docx", "docx"},
+			{"pptx", "deck.pptx", "pptx"},
+			{"markdown", "README.md", "md"},
+			{"txt", "notes.txt", "txt"},
+			{"json", "payload.json", "json"},
+			{"image", "diagram.png", "visual"},
+			{"csv in filename stem", "csv_summary.pdf", "pdf"},
+			{"double extension xlsx.pdf", "table.xlsx.pdf", ""},
+			{"renamed fake.xlsx detected as pdf", "fake.xlsx", "pdf"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var depsCalls atomic.Int32
+				stop := errors.New("entered compilation")
+				common.SetDepsResolver(func(context.Context, string, string, string) (common.Deps, error) {
+					depsCalls.Add(1)
+					return common.Deps{}, stop
+				})
+				t.Cleanup(func() { common.SetDepsResolver(nil) })
+
+				comp, err := NewKnowledgeCompilerComponent("Compiler", map[string]any{
+					"compilation_template_id": "tpl-structure",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx := runtime.WithState(context.Background(), runtime.NewCanvasState("run-keep", "sess-keep"))
+				globals.SeedIngestionGlobals(ctx, map[string]any{
+					"name":      tc.fileName,
+					"file_type": tc.fileType,
+					"doc_id":    "doc-keep",
+					"tenant_id": "t1",
+				})
+				_, err = comp.Invoke(ctx, nil, map[string]any{
+					"chunks": makeChunks(2),
+				})
+				if !errors.Is(err, stop) || depsCalls.Load() != 1 {
+					t.Fatalf("non-tabular %s/%s: err=%v depsCalls=%d, want normal compilation",
+						tc.fileName, tc.fileType, err, depsCalls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("KC_SKIP_MIN_CHUNKS boundary compiles below threshold and skips at or above threshold", func(t *testing.T) {
+		t.Setenv(clog.EnvKCSkipFileTypes, "xlsx,xls,csv")
+		installVariantTemplateResolver(t, "structure")
+
+		comp, err := NewKnowledgeCompilerComponent("Compiler", map[string]any{
+			"compilation_template_id": "tpl-structure",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			name       string
+			minEnv     string
+			chunkCount int
+			wantSkip   bool
+		}{
+			{"below threshold compiles", "3", 2, false},
+			{"equal threshold skips", "3", 3, true},
+			{"above threshold skips", "3", 4, true},
+			{"negative threshold clamps to 0 and skips", "-5", 1, true},
+			{"malformed threshold falls back to 0 and skips", "not-a-number", 1, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv(clog.EnvKCSkipMinChunks, tc.minEnv)
+				var depsCalls atomic.Int32
+				stop := errors.New("entered compilation")
+				common.SetDepsResolver(func(context.Context, string, string, string) (common.Deps, error) {
+					depsCalls.Add(1)
+					return common.Deps{}, stop
+				})
+				t.Cleanup(func() { common.SetDepsResolver(nil) })
+
+				ctx := runtime.WithState(context.Background(), runtime.NewCanvasState("run-min", "sess-min"))
+				globals.SeedIngestionGlobals(ctx, map[string]any{
+					"name":      "sheet.xlsx",
+					"file_type": "xlsx",
+					"doc_id":    "doc-min",
+					"tenant_id": "t1",
+				})
+				out, err := comp.Invoke(ctx, nil, map[string]any{
+					"chunks": makeChunks(tc.chunkCount),
+				})
+				if tc.wantSkip {
+					if err != nil {
+						t.Fatalf("expected skip, got err=%v", err)
+					}
+					if depsCalls.Load() != 0 {
+						t.Fatalf("depsCalls = %d, want 0 when skipped", depsCalls.Load())
+					}
+					gotChunks, _ := out["chunks"].([]any)
+					if len(gotChunks) != tc.chunkCount {
+						t.Fatalf("len(chunks) = %d, want %d", len(gotChunks), tc.chunkCount)
+					}
+				} else {
+					if !errors.Is(err, stop) || depsCalls.Load() != 1 {
+						t.Fatalf("expected compilation below threshold: err=%v depsCalls=%d", err, depsCalls.Load())
+					}
+				}
+			})
+		}
+	})
 }
 
 // TestMain installs the stub resolvers for the variant unit tests.

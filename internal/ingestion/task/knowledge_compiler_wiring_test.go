@@ -18,13 +18,26 @@ package task
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync/atomic"
 	"testing"
 
+	"gorm.io/gorm"
+
 	"ragflow/internal/agent/runtime"
+	appcommon "ragflow/internal/common"
 	"ragflow/internal/engine"
 	"ragflow/internal/engine/types"
 	"ragflow/internal/entity"
+	"ragflow/internal/ingestion/component"
+	"ragflow/internal/ingestion/component/globals"
+	knowledgecompiler "ragflow/internal/ingestion/component/knowledge_compiler"
 	kc "ragflow/internal/ingestion/component/knowledge_compiler/common"
+	"ragflow/internal/ingestion/task/indexdoc"
+	"ragflow/internal/service/datasetartifact"
+	"ragflow/internal/tokenizer"
 )
 
 // TestKnowledgeCompilerRegisteredByWiring locks the composition-root contract:
@@ -167,5 +180,144 @@ func TestChatConfigForRequestCarriesJSONMode(t *testing.T) {
 
 	if cfg := chatConfigForRequest(kc.ChatRequest{}); cfg != nil {
 		t.Fatalf("config = %+v, want nil so the driver defaults apply", cfg)
+	}
+}
+
+type stubTokenizerEmbedder struct {
+	calls atomic.Int32
+}
+
+func (e *stubTokenizerEmbedder) MaxTokens() int { return 8192 }
+func (e *stubTokenizerEmbedder) BatchSize() int { return 16 }
+func (e *stubTokenizerEmbedder) Encode(_ context.Context, texts []string) ([]component.EmbeddingResult, error) {
+	e.calls.Add(1)
+	res := make([]component.EmbeddingResult, len(texts))
+	for i := range texts {
+		res[i] = component.EmbeddingResult{
+			Vector:     []float64{0.1, 0.2, 0.3, 0.4},
+			TokenCount: 5,
+		}
+	}
+	return res, nil
+}
+
+// TestKnowledgeCompilerSkippedTabularChunksFlowThroughTokenizer verifies the
+// end-to-end downstream contract when KC_SKIP_FILE_TYPES skips an XLSX file:
+// Compiler invokes 0 LLM/Embed/Deps calls, passes all table + XLSX VLM image
+// chunks verbatim to Tokenizer, Tokenizer embeds and tokenizes every chunk,
+// PipelineExecutor helpers count all source chunks with zero compiled variants,
+// and an empty DocumentStructureGraphResponse marshals "templates":[] (not null).
+func TestKnowledgeCompilerSkippedTabularChunksFlowThroughTokenizer(t *testing.T) {
+	t.Setenv(appcommon.EnvKCSkipFileTypes, "xlsx,xls,csv")
+	t.Setenv(appcommon.EnvKCSkipMinChunks, "")
+	// Use the pure-Go infinity tokenizer mode so full_text + embedding both run
+	// deterministically under CGO_ENABLED=0 without requiring the C++ pool.
+	tokenizer.SetEngineType("infinity")
+	t.Cleanup(func() { tokenizer.SetEngineType("") })
+
+	var compilerDepsCalls atomic.Int32
+	kc.SetDepsResolver(func(context.Context, string, string, string) (kc.Deps, error) {
+		compilerDepsCalls.Add(1)
+		return kc.Deps{}, errors.New("compiler deps must not be called when skipped")
+	})
+	kc.SetTemplateResolver(func(_ context.Context, _ *gorm.DB, _, templateID string) (kc.TemplateInfo, error) {
+		return kc.TemplateInfo{ID: templateID, Kind: "tree", Config: map[string]any{}}, nil
+	})
+	t.Cleanup(func() {
+		kc.SetDepsResolver(newKnowledgeCompilerDepsResolver())
+		kc.SetTemplateResolver(newKnowledgeCompilerTemplateResolver())
+	})
+
+	comp, err := knowledgecompiler.NewKnowledgeCompilerComponent("Compiler", map[string]any{
+		"compilation_template_id": "tpl-tree",
+	})
+	if err != nil {
+		t.Fatalf("NewKnowledgeCompilerComponent: %v", err)
+	}
+
+	ctx := runtime.WithState(context.Background(), runtime.NewCanvasState("run-xlsx", "sess-xlsx"))
+	globals.SeedIngestionGlobals(ctx, map[string]any{
+		"name":      "financial_ledger.xlsx",
+		"file_type": "xlsx",
+		"doc_id":    "doc-xlsx-1",
+		"tenant_id": "tenant-1",
+		"kb_id":     "kb-1",
+		"lang":      "English",
+	})
+
+	upstreamChunks := []map[string]any{
+		{"id": "row-1", "text": "<table><tr><td>Month</td><td>Revenue</td></tr><tr><td>Jan</td><td>1200</td></tr></table>", "doc_type_kwd": "table"},
+		{"id": "img-1", "text": "Bar chart of quarterly revenue extracted by VLM", "doc_type_kwd": "image", "image_id": "xlsx-img-1"},
+		{"id": "row-2", "text": "<table><tr><td>Month</td><td>Revenue</td></tr><tr><td>Feb</td><td>1500</td></tr></table>", "doc_type_kwd": "table"},
+	}
+
+	compilerOut, err := comp.Invoke(ctx, nil, map[string]any{
+		"chunks": upstreamChunks,
+	})
+	if err != nil {
+		t.Fatalf("Compiler.Invoke: %v", err)
+	}
+	if compilerDepsCalls.Load() != 0 {
+		t.Fatalf("compiler deps calls = %d, want 0", compilerDepsCalls.Load())
+	}
+
+	emb := &stubTokenizerEmbedder{}
+	tokComp, err := component.NewTokenizerComponentWithResolver(
+		map[string]any{"search_method": []string{"full_text", "embedding"}},
+		func(context.Context, string, string) (component.Embedder, string, error) {
+			return emb, "stub-embed-v1", nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewTokenizerComponentWithResolver: %v", err)
+	}
+
+	tokOut, err := tokComp.Invoke(ctx, nil, compilerOut)
+	if err != nil {
+		t.Fatalf("Tokenizer.Invoke: %v", err)
+	}
+	if emb.calls.Load() == 0 {
+		t.Fatal("expected Tokenizer to embed passed-through XLSX chunks")
+	}
+
+	normalized := indexdoc.NormalizeChunks(tokOut)
+	if len(normalized) != 3 {
+		t.Fatalf("NormalizeChunks len = %d, want 3 (2 table + 1 VLM image)", len(normalized))
+	}
+	if got := countOriginalChunkIDs(normalized); got != 3 {
+		t.Fatalf("countOriginalChunkIDs = %d, want 3", got)
+	}
+	if variants := compiledVariants(normalized); len(variants) != 0 {
+		t.Fatalf("compiledVariants = %v, want empty (no dataset compile event)", variants)
+	}
+	if taskTypes := compiledTaskTypes(normalized); len(taskTypes) != 0 {
+		t.Fatalf("compiledTaskTypes = %v, want empty", taskTypes)
+	}
+	for i, row := range normalized {
+		if _, ok := row["q_4_vec"]; !ok {
+			t.Fatalf("chunk[%d] missing embedding vector q_4_vec: %#v", i, row)
+		}
+		if ltks, _ := row["content_ltks"].(string); strings.TrimSpace(ltks) == "" {
+			t.Fatalf("chunk[%d] missing full-text tokens content_ltks: %#v", i, row)
+		}
+		if ttks, _ := row["title_tks"].(string); !strings.Contains(ttks, "financial_ledger") {
+			t.Fatalf("chunk[%d] title_tks = %q, want financial_ledger", i, ttks)
+		}
+	}
+	if normalized[1]["doc_type_kwd"] != "image" || normalized[1]["image_id"] != "xlsx-img-1" {
+		t.Fatalf("XLSX embedded VLM image chunk metadata lost: %#v", normalized[1])
+	}
+
+	// Lock the structure/graph empty-document serialization contract: templates
+	// must serialize as [] (empty JSON array), never null.
+	emptyGraph := &datasetartifact.DocumentStructureGraphResponse{
+		Templates: []datasetartifact.DocumentStructureGraphTemplate{},
+	}
+	rawJSON, err := json.Marshal(emptyGraph)
+	if err != nil {
+		t.Fatalf("marshal empty DocumentStructureGraphResponse: %v", err)
+	}
+	if !strings.Contains(string(rawJSON), `"templates":[]`) {
+		t.Fatalf("empty structure/graph JSON = %s, want \"templates\":[]", rawJSON)
 	}
 }

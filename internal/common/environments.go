@@ -629,6 +629,12 @@ const (
 	EnvChapterMinPages            = "PARSER_CHAPTER_MIN_PAGES"
 	EnvChapterMaxPages            = "PARSER_CHAPTER_MAX_PAGES"
 	EnvChapterConcurrency         = "PARSER_CHAPTER_CONCURRENCY"
+
+	// KnowledgeCompiler selective skip settings (e.g. "xlsx,xls,csv" to pass
+	// tabular chunks straight through to Tokenizer without LLM compilation).
+	// Empty KC_SKIP_FILE_TYPES disables skipping by default.
+	EnvKCSkipFileTypes = "KC_SKIP_FILE_TYPES"
+	EnvKCSkipMinChunks = "KC_SKIP_MIN_CHUNKS"
 )
 
 // EnvLLMHTTPResponseHeaderTimeout bounds how long an outbound provider call may

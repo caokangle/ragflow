@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -154,6 +155,18 @@ func (c *KnowledgeCompilerComponent) Invoke(ctx context.Context, db *gorm.DB, in
 	in, err := buildInputs(inputs, param)
 	if err != nil {
 		return nil, err
+	}
+	if skip, fileName, fileType, minChunks := shouldSkipKnowledgeCompile(ctx, inputs, len(in.Chunks)); skip {
+		clog.Info("knowledge_compiler: skipped by KC_SKIP_FILE_TYPES",
+			zap.String("doc_id", in.DocID),
+			zap.String("file_name", fileName),
+			zap.String("file_type", fileType),
+			zap.Int("chunks", len(in.Chunks)),
+			zap.Int("min_chunks", minChunks),
+		)
+		result := mergeChunks(inputs, nil)
+		(progress.Window{Span: 1}).Report(ctx, 1)
+		return result, nil
 	}
 	if in.DocID != "" {
 		ctx = knowledge_compile.WithCompilerDocID(ctx, in.DocID)
@@ -307,6 +320,114 @@ func (c *KnowledgeCompilerComponent) Invoke(ctx context.Context, db *gorm.DB, in
 	}
 	(progress.Window{Span: 1}).Report(ctx, 1)
 	return result, nil
+}
+
+func normalizeSkipFileType(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, ".")
+	return strings.TrimSpace(s)
+}
+
+func kcSkipFileTypes() map[string]struct{} {
+	entries := clog.SplitCommaList(clog.EnvKCSkipFileTypes)
+	if len(entries) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		if norm := normalizeSkipFileType(entry); norm != "" {
+			set[norm] = struct{}{}
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	return set
+}
+
+func kcSkipMinChunks() int {
+	v := clog.GetEnvInt(clog.EnvKCSkipMinChunks, 0)
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+func fileDescriptorName(raw any) string {
+	switch v := raw.(type) {
+	case map[string]any:
+		if name, ok := v["name"].(string); ok {
+			return strings.TrimSpace(name)
+		}
+	case []map[string]any:
+		if len(v) > 0 {
+			if name, ok := v[0]["name"].(string); ok {
+				return strings.TrimSpace(name)
+			}
+		}
+	case []any:
+		if len(v) > 0 {
+			if m, ok := v[0].(map[string]any); ok {
+				if name, ok := m["name"].(string); ok {
+					return strings.TrimSpace(name)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func resolveCompilerFileName(ctx context.Context, inputs map[string]any) string {
+	for _, key := range []string{"name", "file_name", "sys.name"} {
+		if v := strings.TrimSpace(globals.GlobalOrInput(ctx, inputs, key, "")); v != "" {
+			return v
+		}
+	}
+	if name := fileDescriptorName(inputs["file"]); name != "" {
+		return name
+	}
+	if st, err := runtime.GetStateFromContext(ctx); err == nil && st != nil {
+		if raw, ok := st.GetGlobal("file"); ok {
+			if name := fileDescriptorName(raw); name != "" {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+func resolveCompilerFileType(ctx context.Context, inputs map[string]any, fileName string) string {
+	for _, key := range []string{"file_type", "sys.type"} {
+		if raw := globals.GlobalOrInput(ctx, inputs, key, ""); raw != "" {
+			if norm := normalizeSkipFileType(raw); norm != "" && norm != "other" {
+				return norm
+			}
+		}
+	}
+	if fileName != "" {
+		return normalizeSkipFileType(filepath.Ext(fileName))
+	}
+	return ""
+}
+
+func shouldSkipKnowledgeCompile(ctx context.Context, inputs map[string]any, chunkCount int) (skip bool, fileName, fileType string, minChunks int) {
+	skipTypes := kcSkipFileTypes()
+	if len(skipTypes) == 0 {
+		return false, "", "", 0
+	}
+	fileName = resolveCompilerFileName(ctx, inputs)
+	fileType = resolveCompilerFileType(ctx, inputs, fileName)
+	if fileType == "" {
+		return false, fileName, "", 0
+	}
+	if _, matched := skipTypes[fileType]; !matched {
+		return false, fileName, fileType, 0
+	}
+	minChunks = kcSkipMinChunks()
+	if minChunks > 0 && chunkCount < minChunks {
+		return false, fileName, fileType, minChunks
+	}
+	return true, fileName, fileType, minChunks
 }
 
 // wikiActiveStateValues keeps the component output checkpoint-safe. Pipeline

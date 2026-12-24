@@ -72,3 +72,15 @@ func TestTaskIDKey_NotAWhitelistedMetadataKey(t *testing.T) {
 		t.Errorf("TaskID after hostile seed = %q, want \"task-real\"", got)
 	}
 }
+
+func TestFileType_RoundTripsThroughGlobals(t *testing.T) {
+	st := &runtime.CanvasState{Globals: map[string]any{}}
+	ctx := runtime.WithState(context.Background(), st)
+	PublishGlobals(ctx, map[string]any{"name": "sales_2026.xlsx", "file_type": "xlsx"})
+	if got := GlobalOrInput(ctx, nil, "file_type", ""); got != "xlsx" {
+		t.Fatalf("GlobalOrInput(file_type) = %q, want %q", got, "xlsx")
+	}
+	if got := GlobalOrInput(ctx, nil, "name", ""); got != "sales_2026.xlsx" {
+		t.Fatalf("GlobalOrInput(name) = %q, want %q", got, "sales_2026.xlsx")
+	}
+}

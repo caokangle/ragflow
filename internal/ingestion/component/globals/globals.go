@@ -60,6 +60,7 @@ func canvasStateFromContext(ctx context.Context) *runtime.CanvasState {
 // as its own.
 var GlobalMetadataKeys = []string{
 	"name",
+	"file_type",
 	"doc_id",
 	"bucket",
 	"path",
