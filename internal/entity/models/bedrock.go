@@ -1079,8 +1079,8 @@ func (b *BedrockModel) embedTitan(ctx context.Context, modelID string, texts []s
 		req := bedrockTitanEmbeddingRequest{
 			InputText: text,
 		}
-		if embeddingConfig != nil && embeddingConfig.Dimension > 0 && strings.HasPrefix(modelID, "amazon.titan-embed-text-v2") {
-			req.Dimensions = &embeddingConfig.Dimension
+		if dim := EffectiveEmbeddingDimension(embeddingConfig); dim > 0 && strings.HasPrefix(modelID, "amazon.titan-embed-text-v2") {
+			req.Dimensions = &dim
 		}
 		respBody, err := b.invokeEmbeddingModel(ctx, modelID, req, region, key)
 		if err != nil {
@@ -1113,8 +1113,8 @@ func (b *BedrockModel) embedCohere(ctx context.Context, modelID string, texts []
 		Texts:     texts,
 		InputType: inputType,
 	}
-	if embeddingConfig != nil && embeddingConfig.Dimension > 0 && strings.HasPrefix(modelID, "cohere.embed-v4") {
-		req.OutputDimension = &embeddingConfig.Dimension
+	if dim := EffectiveEmbeddingDimension(embeddingConfig); dim > 0 && strings.HasPrefix(modelID, "cohere.embed-v4") {
+		req.OutputDimension = &dim
 	}
 	respBody, err := b.invokeEmbeddingModel(ctx, modelID, req, region, key)
 	if err != nil {

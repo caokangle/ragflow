@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -383,6 +385,22 @@ type EmbedRequest struct {
 type EmbeddingConfig struct {
 	Dimension      int
 	EncodingFormat string
+}
+
+// EffectiveEmbeddingDimension resolves the requested output dimension for an
+// embedding call. An explicit positive Dimension in cfg always takes
+// precedence; otherwise, a positive integer from RAGFLOW_EMBEDDING_DIMENSION
+// is used as the default. Returns 0 when neither is set to a positive value.
+func EffectiveEmbeddingDimension(cfg *EmbeddingConfig) int {
+	if cfg != nil && cfg.Dimension > 0 {
+		return cfg.Dimension
+	}
+	if v := strings.TrimSpace(os.Getenv("RAGFLOW_EMBEDDING_DIMENSION")); v != "" {
+		if dim, err := strconv.Atoi(v); err == nil && dim > 0 {
+			return dim
+		}
+	}
+	return 0
 }
 
 type RerankRequest struct {

@@ -645,9 +645,9 @@ func (g *GoogleModel) Embed(ctx context.Context, modelName *string, request Embe
 	}
 
 	var cfg *genai.EmbedContentConfig
-	if embeddingConfig != nil && embeddingConfig.Dimension > 0 {
-		dim := int32(embeddingConfig.Dimension)
-		cfg = &genai.EmbedContentConfig{OutputDimensionality: &dim}
+	if dim := EffectiveEmbeddingDimension(embeddingConfig); dim > 0 {
+		outDim := int32(dim)
+		cfg = &genai.EmbedContentConfig{OutputDimensionality: &outDim}
 	}
 
 	resp, err := client.Models.EmbedContent(ctx, *modelName, contents, cfg)

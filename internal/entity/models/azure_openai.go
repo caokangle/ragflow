@@ -262,8 +262,8 @@ func (a *AzureOpenAIModel) Embed(ctx context.Context, modelName *string, request
 	reqBody := map[string]interface{}{
 		"input": request.Texts,
 	}
-	if embeddingConfig != nil && embeddingConfig.Dimension > 0 {
-		reqBody["dimensions"] = embeddingConfig.Dimension
+	if dim := EffectiveEmbeddingDimension(embeddingConfig); dim > 0 {
+		reqBody["dimensions"] = dim
 	}
 
 	body, err := a.baseModel.doRequest(ctx, url, apiConfig, reqBody, nonStreamCallTimeout)

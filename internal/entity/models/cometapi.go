@@ -247,8 +247,8 @@ func (c *CometAPIModel) Embed(ctx context.Context, modelName *string, request Em
 		"model": *modelName,
 		"input": request.Texts,
 	}
-	if embeddingConfig != nil && embeddingConfig.Dimension > 0 {
-		reqBody["dimensions"] = embeddingConfig.Dimension
+	if dim := EffectiveEmbeddingDimension(embeddingConfig); dim > 0 {
+		reqBody["dimensions"] = dim
 	}
 
 	body, err := c.baseModel.doRequest(ctx, baseURL, apiConfig, reqBody, nonStreamCallTimeout)

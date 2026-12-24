@@ -230,8 +230,8 @@ func (m *MistralModel) Embed(ctx context.Context, modelName *string, request Emb
 		"model": *modelName,
 		"input": request.Texts,
 	}
-	if embeddingConfig != nil && embeddingConfig.Dimension > 0 {
-		reqBody["output_dimension"] = embeddingConfig.Dimension
+	if dim := EffectiveEmbeddingDimension(embeddingConfig); dim > 0 {
+		reqBody["output_dimension"] = dim
 	}
 
 	jsonData, err := json.Marshal(reqBody)

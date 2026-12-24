@@ -171,8 +171,8 @@ func (z *ZhipuAIModel) Embed(ctx context.Context, modelName *string, request Emb
 	reqBody := map[string]interface{}{}
 	reqBody["model"] = modelName
 	reqBody["input"] = request.Texts
-	if embeddingConfig != nil && embeddingConfig.Dimension > 0 {
-		reqBody["dimensions"] = embeddingConfig.Dimension
+	if dim := EffectiveEmbeddingDimension(embeddingConfig); dim > 0 {
+		reqBody["dimensions"] = dim
 	}
 
 	jsonData, err := json.Marshal(reqBody)

@@ -192,8 +192,8 @@ func (a *AstraflowModel) Embed(ctx context.Context, modelName *string, request E
 		"model": *modelName,
 		"input": request.Texts,
 	}
-	if embeddingConfig != nil && embeddingConfig.Dimension > 0 {
-		reqBody["dimensions"] = embeddingConfig.Dimension
+	if dim := EffectiveEmbeddingDimension(embeddingConfig); dim > 0 {
+		reqBody["dimensions"] = dim
 	}
 
 	jsonData, err := json.Marshal(reqBody)

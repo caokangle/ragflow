@@ -202,8 +202,8 @@ func (n *N1NModel) Embed(ctx context.Context, modelName *string, request EmbedRe
 		Model: *modelName,
 		Input: request.Texts,
 	}
-	if embeddingConfig != nil && embeddingConfig.Dimension > 0 {
-		reqBody.Dimensions = embeddingConfig.Dimension
+	if dim := EffectiveEmbeddingDimension(embeddingConfig); dim > 0 {
+		reqBody.Dimensions = dim
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, nonStreamCallTimeout)

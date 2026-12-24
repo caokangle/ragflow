@@ -92,8 +92,8 @@ func (v *VoyageModel) Embed(ctx context.Context, modelName *string, request Embe
 		"input":      request.Texts,
 		"input_type": inputType,
 	}
-	if embeddingConfig != nil && embeddingConfig.Dimension > 0 {
-		reqBody["output_dimension"] = embeddingConfig.Dimension
+	if dim := EffectiveEmbeddingDimension(embeddingConfig); dim > 0 {
+		reqBody["output_dimension"] = dim
 	}
 
 	jsonData, err := json.Marshal(reqBody)
