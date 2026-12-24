@@ -1109,3 +1109,52 @@ func TestMaybeDispatchVideoRejectsExplicitly(t *testing.T) {
 		t.Fatalf("handled = %v, err = %v, want pass-through for images", handled, err)
 	}
 }
+
+func TestMaybeDispatchImage_DownsamplesOversizedStandaloneImage(t *testing.T) {
+	t.Setenv(common.EnvVisionMaxImagePixels, "")
+	t.Setenv(common.EnvVisionMaxImageEdge, "")
+
+	origResolver := resolveTenantModelByType
+	t.Cleanup(func() { resolveTenantModelByType = origResolver })
+
+	drv := &imagePromptCaptureDriver{}
+	resolveTenantModelByType = func(context.Context, *gorm.DB, string, entity.ModelType) (modelModule.ModelDriver, string, string, *modelModule.APIConfig, int, error) {
+		// 8192 context -> (8192-4096)*600 = 2,457,600 px ceiling.
+		return drv, "qwen-vl-8k", "", &modelModule.APIConfig{}, 8192, nil
+	}
+
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 4000, 1600))); err != nil {
+		t.Fatalf("encode oversized standalone image: %v", err)
+	}
+
+	setups := imageSwitchSetups(t, false)
+	_, dispatched, err := maybeDispatchImage(
+		t.Context(), parser.NewPictureParser(),
+		dao.DB,
+		utility.FileTypeVISUAL,
+		"blueprint.png",
+		buf.Bytes(),
+		map[string]any{"tenant_id": "t1"},
+		setups,
+		true, visionSettings{},
+	)
+	if err != nil || !dispatched {
+		t.Fatalf("maybeDispatchImage: dispatched=%v err=%v", dispatched, err)
+	}
+	if len(drv.captured) == 0 {
+		t.Fatal("expected VLM call for standalone image")
+	}
+	parts, ok := drv.captured[0].Content.([]interface{})
+	if !ok || len(parts) < 2 {
+		t.Fatalf("unexpected VLM message content: %#v", drv.captured[0].Content)
+	}
+	imgPart, _ := parts[1].(map[string]any)
+	imgURL, _ := imgPart["image_url"].(map[string]any)
+	sentURI, _ := imgURL["url"].(string)
+	decoded, _ := decodeDataURIImage(t, sentURI)
+	w, h := decoded.Bounds().Dx(), decoded.Bounds().Dy()
+	if w > 3200 || h > 3200 || int64(w)*int64(h) > 2_457_600 {
+		t.Fatalf("standalone image sent as %dx%d (%d px), exceeds 8192 context budget or 3200 edge", w, h, int64(w)*int64(h))
+	}
+}

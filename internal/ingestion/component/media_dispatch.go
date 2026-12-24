@@ -413,8 +413,9 @@ func describeImage(
 		modelName string
 		// modelID: the tenant-model ID (a gp- member when modelRef is a gp-
 		// group) the target resolved from; the flip retires exactly it.
-		modelID   string
-		apiConfig *modelModule.APIConfig
+		modelID       string
+		apiConfig     *modelModule.APIConfig
+		contextLength int
 		// fromGroup: the target was resolved from the gp- group member. A
 		// fallback to the tenant default says nothing about any member's
 		// health, so its failures must not flip one.
@@ -425,16 +426,16 @@ func describeImage(
 		var err error
 		primary := false
 		if modelRef != "" {
-			target.driver, target.modelName, target.modelID, target.apiConfig, _, err = resolveModelConfig(ctx, db, tenantID, entity.ModelTypeImage2Text, modelRef)
+			target.driver, target.modelName, target.modelID, target.apiConfig, target.contextLength, err = resolveModelConfig(ctx, db, tenantID, entity.ModelTypeImage2Text, modelRef)
 			if err == nil {
 				primary = true
 			} else {
 				common.Warn("media dispatch image: per-call VLM resolve failed, falling back to tenant default",
 					zap.String("modelRef", modelRef), zap.String("tenant", tenantID), zap.Error(err))
-				target.driver, target.modelName, target.modelID, target.apiConfig, _, err = resolveTenantModelByType(ctx, db, tenantID, entity.ModelTypeImage2Text)
+				target.driver, target.modelName, target.modelID, target.apiConfig, target.contextLength, err = resolveTenantModelByType(ctx, db, tenantID, entity.ModelTypeImage2Text)
 			}
 		} else {
-			target.driver, target.modelName, target.modelID, target.apiConfig, _, err = resolveTenantModelByType(ctx, db, tenantID, entity.ModelTypeImage2Text)
+			target.driver, target.modelName, target.modelID, target.apiConfig, target.contextLength, err = resolveTenantModelByType(ctx, db, tenantID, entity.ModelTypeImage2Text)
 		}
 		if err == nil && target.driver == nil {
 			err = fmt.Errorf("no usable vision model")
@@ -457,16 +458,16 @@ func describeImage(
 	} else {
 		prompt += "\n\n" + visionResponseLanguageInstruction(lang)
 	}
-	messages := []modelModule.Message{{
-		Role: "user",
-		Content: []interface{}{
-			map[string]any{"type": "text", "text": prompt},
-			map[string]any{"type": "image_url", "image_url": map[string]any{"url": dataURI}},
-		},
-	}}
 	visionFlag := true
 	var target *imageVisionTarget
 	var resp *modelModule.ChatResponse
+	var lastStats visionImageStats
+	var lastContextLength int
+	type preparedImagePayload struct {
+		uri   string
+		stats visionImageStats
+	}
+	preparedByContext := make(map[int]preparedImagePayload)
 	err := dao.InvokeWithGroupFailover(ctx, db, tenantID, entity.ModelTypeImage2Text, modelRef,
 		func(ctx context.Context) (*imageVisionTarget, error) {
 			target = nil
@@ -474,6 +475,25 @@ func describeImage(
 		}, nil,
 		func(ctx context.Context, t *imageVisionTarget) error {
 			target = t
+			lastContextLength = t.contextLength
+			prepared, ok := preparedByContext[t.contextLength]
+			if !ok {
+				uri, stats, prepErr := prepareVisionPayloadForVLM(dataURI, t.contextLength)
+				if prepErr != nil {
+					lastStats = stats
+					return prepErr
+				}
+				prepared = preparedImagePayload{uri: uri, stats: stats}
+				preparedByContext[t.contextLength] = prepared
+			}
+			lastStats = prepared.stats
+			messages := []modelModule.Message{{
+				Role: "user",
+				Content: []interface{}{
+					map[string]any{"type": "text", "text": prompt},
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": prepared.uri}},
+				},
+			}}
 			chatModel := modelModule.NewChatModel(t.driver, &t.modelName, t.apiConfig)
 			finish := agentruntime.TrackIO(ctx, "Parser", "VLM", "media=image")
 			r, invErr := chatModel.ChatWithMessages(ctx, messages, &modelModule.ChatConfig{Vision: &visionFlag}, nil)
@@ -486,7 +506,20 @@ func describeImage(
 			return target != nil && target.fromGroup && groupModelFailoverCanRetry(failErr)
 		})
 	if err != nil {
-		return "", []string{fmt.Sprintf("image VLM enhancement failed: %v", err)}
+		common.Warn("media dispatch image: VLM request failed",
+			zap.Int("orig_width", lastStats.OrigWidth),
+			zap.Int("orig_height", lastStats.OrigHeight),
+			zap.Int64("orig_pixels", lastStats.OrigPixels()),
+			zap.Int("sent_width", lastStats.SentWidth),
+			zap.Int("sent_height", lastStats.SentHeight),
+			zap.Int64("sent_pixels", lastStats.SentPixels()),
+			zap.Int("sent_bytes", lastStats.SentBytes),
+			zap.Int("encoded_bytes", lastStats.EncodedBytes),
+			zap.Bool("resized", lastStats.Resized),
+			zap.Int("context_length", lastContextLength),
+			zap.Error(err),
+		)
+		return "", []string{fmt.Sprintf("image VLM enhancement failed (%s): %v", lastStats.Summary(), err)}
 	}
 	vlmText := ""
 	if resp != nil && resp.Answer != nil {

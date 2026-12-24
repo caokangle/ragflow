@@ -1687,3 +1687,73 @@ func TestVisionEnhancement_PDFTableModes(t *testing.T) {
 		}
 	})
 }
+
+func TestVisionEnhancement_RespectsModelContextLengthAndLogsFailureStats(t *testing.T) {
+	t.Setenv(common.EnvVisionMaxImagePixels, "")
+	t.Setenv(common.EnvVisionMaxImageEdge, "")
+
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 2400, 2000))); err != nil {
+		t.Fatalf("encode test image: %v", err)
+	}
+	inlineURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+
+	smallCtxResolver := func(_ context.Context, _ *gorm.DB, _ string, _ entity.ModelType) (modelModule.ModelDriver, string, string, *modelModule.APIConfig, int, error) {
+		return &visionEnhanceFakeDriver{}, "qwen-vl-8k", "", &modelModule.APIConfig{}, 8192, nil
+	}
+
+	t.Run("downsamples inline image to fit 8192 context budget", func(t *testing.T) {
+		invoker := &visionEnhanceCaptureInvoker{}
+		swapVisionGlobals(t, smallCtxResolver, invoker.invoke, fakePrompt)
+
+		dispatched := parser.ParseResult{
+			JSON: parser.MapsToItems([]map[string]any{{
+				"text":         "",
+				"image":        inlineURI,
+				"doc_type_kwd": "image",
+			}}),
+		}
+		_, handled, err := maybeDispatchVisionEnhancement(
+			t.Context(), dao.DB, utility.FileTypePDF, dispatched,
+			map[string]any{"tenant_id": "t1"}, visionSettings{}, progress.Window{},
+		)
+		if err != nil || !handled {
+			t.Fatalf("maybeDispatchVisionEnhancement: handled=%v err=%v", handled, err)
+		}
+		if len(invoker.images) != 1 {
+			t.Fatalf("VLM calls = %d, want 1", len(invoker.images))
+		}
+		decoded, _ := decodeDataURIImage(t, invoker.images[0])
+		gotPixels := int64(decoded.Bounds().Dx()) * int64(decoded.Bounds().Dy())
+		if gotPixels > 2_457_600 {
+			t.Fatalf("dispatched image %v (%d px) exceeds 8192 context budget 2457600", decoded.Bounds(), gotPixels)
+		}
+	})
+
+	t.Run("failure warning includes sent and original dimensions", func(t *testing.T) {
+		swapVisionGlobals(t, smallCtxResolver, func(context.Context, modelModule.ModelDriver, string, []modelModule.Message, *modelModule.APIConfig) (*modelModule.ChatResponse, error) {
+			return nil, errors.New("context_length_exceeded")
+		}, fakePrompt)
+
+		dispatched := parser.ParseResult{
+			JSON: parser.MapsToItems([]map[string]any{{
+				"text":         "",
+				"image":        inlineURI,
+				"doc_type_kwd": "image",
+			}}),
+		}
+		res, _, err := maybeDispatchVisionEnhancement(
+			t.Context(), dao.DB, utility.FileTypePDF, dispatched,
+			map[string]any{"tenant_id": "t1"}, visionSettings{}, progress.Window{},
+		)
+		if err != nil {
+			t.Fatalf("maybeDispatchVisionEnhancement: %v", err)
+		}
+		joined := strings.Join(res.Warnings, "\n")
+		for _, want := range []string{"context_length_exceeded", "sent=", "orig=2400x2000", "px"} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("warnings %q missing %q", joined, want)
+			}
+		}
+	})
+}

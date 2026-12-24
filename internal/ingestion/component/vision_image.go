@@ -23,7 +23,6 @@ import (
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
-	"image/png"
 	"io"
 	"strings"
 	"sync"
@@ -39,6 +38,9 @@ import (
 var (
 	maxVisionImageBytes = media.ImageMaxBytes()
 	maxVLMEncodedBytes  = (maxVisionImageBytes+2)/3*4 + 256
+	// visionPNGFallbackThresholdBytes switches lossless PNG encoding to high-quality
+	// JPEG when the PNG payload exceeds 4 MiB so large rasters do not bloat base64.
+	visionPNGFallbackThresholdBytes = media.DefaultVisionPNGFallbackThresholdBytes
 )
 
 const (
@@ -51,7 +53,24 @@ const (
 	// budget and reject every VLM crop.
 	maxVLMCropPixels = 40_000_000
 	maxVLMCropEdge   = 12_000
+
+	defaultVisionMaxImagePixels = media.DefaultVisionMaxImagePixels
+	defaultVisionMaxImageEdge   = media.DefaultVisionMaxImageEdge
 )
+
+type visionImageStats = media.VisionImageStats
+
+func effectiveVisionImageLimits(contextLength int) (int64, int) {
+	return media.EffectiveVisionImageLimits(contextLength)
+}
+
+func fitVisionImageDimensions(w, h int, maxPixels int64, maxEdge int) (int, int, bool) {
+	return media.FitVisionImageDimensions(w, h, maxPixels, maxEdge)
+}
+
+func resizeVisionRaster(img image.Image, maxPixels int64, maxEdge int) (image.Image, visionImageStats) {
+	return media.ResizeVisionRaster(img, maxPixels, maxEdge)
+}
 
 func materializeInlineVisionImage(raw string) (*visionImage, error) {
 	raw = strings.TrimSpace(raw)
@@ -207,20 +226,118 @@ func imageMIMEForFormat(format string) string {
 }
 
 func encodeVisionRaster(img image.Image) (string, error) {
+	dataURI, _, err := encodeVisionRasterWithStats(img)
+	return dataURI, err
+}
+
+func encodeVisionRasterWithStats(img image.Image) (string, visionImageStats, error) {
 	if img == nil {
-		return "", nil
+		return "", visionImageStats{}, nil
 	}
 	if !imageWithinVisionLimits(img) {
-		return "", fmt.Errorf("vision image: raster dimensions exceed limits")
+		return "", visionImageStats{}, fmt.Errorf("vision image: raster dimensions exceed limits")
 	}
-	var encoded bytes.Buffer
-	if err := png.Encode(&encoded, img); err != nil {
-		return "", fmt.Errorf("vision image: encode raster: %w", err)
+	return media.EncodeVisionRaster(img, maxVisionImageBytes, visionPNGFallbackThresholdBytes)
+}
+
+// prepareVisionRasterForVLM downsamples img to fit effectiveVisionImageLimits
+// and encodes it as PNG (or quality-88 JPEG when lossless PNG exceeds 4 MiB).
+func prepareVisionRasterForVLM(img image.Image, contextLength int) (string, visionImageStats, error) {
+	if img == nil {
+		return "", visionImageStats{}, nil
 	}
-	if encoded.Len() > maxVisionImageBytes {
-		return "", fmt.Errorf("vision image: encoded raster exceeds %d bytes", maxVisionImageBytes)
+	maxPixels, maxEdge := effectiveVisionImageLimits(contextLength)
+	resizedImg, resizeStats := resizeVisionRaster(img, maxPixels, maxEdge)
+	dataURI, encStats, err := encodeVisionRasterWithStats(resizedImg)
+	resizeStats.SentBytes = encStats.SentBytes
+	resizeStats.EncodedBytes = encStats.EncodedBytes
+	resizeStats.MIME = encStats.MIME
+	if err != nil {
+		return "", resizeStats, err
 	}
-	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(encoded.Bytes()), nil
+	return dataURI, resizeStats, nil
+}
+
+// prepareVisionPayloadForVLM ensures an inline or standalone image data URI
+// fits within the VLM pixel/edge budget before dispatch. Payloads already
+// within limits are returned unchanged without re-encoding (except lossless
+// PNGs above the 4 MiB fallback threshold). Remote URLs and non-image test
+// fixtures pass through unchanged.
+func prepareVisionPayloadForVLM(raw string, contextLength int) (string, visionImageStats, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", visionImageStats{}, nil
+	}
+	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
+		return trimmed, visionImageStats{EncodedBytes: len(trimmed)}, nil
+	}
+	rawBytes, err := decodeVisionPayload(trimmed)
+	if err != nil {
+		return trimmed, visionImageStats{EncodedBytes: len(trimmed)}, nil
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(rawBytes))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return trimmed, visionImageStats{SentBytes: len(rawBytes), EncodedBytes: len(trimmed)}, nil
+	}
+	maxPixels, maxEdge := effectiveVisionImageLimits(contextLength)
+	_, _, needsResize := fitVisionImageDimensions(cfg.Width, cfg.Height, maxPixels, maxEdge)
+	needsJPEGReencode := strings.EqualFold(format, "png") && visionPNGFallbackThresholdBytes > 0 && len(rawBytes) > visionPNGFallbackThresholdBytes
+	if !needsResize && !needsJPEGReencode {
+		return trimmed, visionImageStats{
+			OrigWidth:    cfg.Width,
+			OrigHeight:   cfg.Height,
+			SentWidth:    cfg.Width,
+			SentHeight:   cfg.Height,
+			SentBytes:    len(rawBytes),
+			EncodedBytes: len(trimmed),
+			Resized:      false,
+			MIME:         imageMIMEForFormat(format),
+		}, nil
+	}
+	img, _, err := image.Decode(bytes.NewReader(rawBytes))
+	if err != nil {
+		return "", visionImageStats{
+			OrigWidth:    cfg.Width,
+			OrigHeight:   cfg.Height,
+			SentBytes:    len(rawBytes),
+			EncodedBytes: len(trimmed),
+		}, fmt.Errorf("vision image: decode for resize: %w", err)
+	}
+	return prepareVisionRasterForVLM(img, contextLength)
+}
+
+// prepareVisionImageForVLM prepares either a cropped raster or an inline image
+// payload on resource before VLM dispatch.
+func prepareVisionImageForVLM(resource *visionImage, contextLength int) error {
+	if resource == nil {
+		return nil
+	}
+	if resource.VLMData == "" && resource.Raster != nil {
+		dataURI, stats, err := prepareVisionRasterForVLM(resource.Raster, contextLength)
+		resource.Raster = nil
+		resource.Stats = stats
+		if err != nil {
+			resource.VLMData = ""
+			return err
+		}
+		resource.VLMData = dataURI
+		resource.VLMDataValidated = dataURI != ""
+		return nil
+	}
+	if resource.VLMData != "" {
+		dataURI, stats, err := prepareVisionPayloadForVLM(resource.VLMData, contextLength)
+		resource.Stats = stats
+		if err != nil {
+			resource.VLMData = ""
+			resource.VLMDataValidated = false
+			return err
+		}
+		if dataURI != resource.VLMData {
+			resource.VLMData = dataURI
+			resource.VLMDataValidated = dataURI != ""
+		}
+	}
+	return nil
 }
 
 const visionPageImageCacheCapacity = 4

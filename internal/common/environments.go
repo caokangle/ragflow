@@ -355,6 +355,14 @@ const (
 	// far longer than the 30s default for one image.
 	EnvVisionChatTimeout = "VISION_CHAT_TIMEOUT"
 
+	// EnvVisionMaxImagePixels sets the maximum pixel area (width * height) of
+	// an image sent to a vision model before proportional downsampling.
+	EnvVisionMaxImagePixels = "VISION_MAX_IMAGE_PIXELS"
+
+	// EnvVisionMaxImageEdge sets the maximum width or height in pixels of an
+	// image sent to a vision model before proportional downsampling.
+	EnvVisionMaxImageEdge = "VISION_MAX_IMAGE_EDGE"
+
 	// EnvDeepDocModelDir points the in-process (Go) DeepDoc backend at the
 	// model snapshot (see common.DeepDocModelFiles); mirrors
 	// the RAGFlow default model dir (internal/rag/res/deepdoc).

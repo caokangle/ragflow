@@ -190,7 +190,7 @@ func (c *visionPDFCropper) Crop(ctx context.Context, item map[string]any) (*visi
 	if len(single) == 0 {
 		return nil, nil
 	}
-	raster := util.CropSectionPositionsRasterLimited(positions, single, deepdoctype.DlaScale, maxVLMCropPixels)
+	raster := util.CropMediaSectionPositionsRasterLimited(positions, single, deepdoctype.DlaScale, maxVLMCropPixels)
 	if raster == nil {
 		return nil, nil
 	}

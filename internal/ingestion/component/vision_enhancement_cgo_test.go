@@ -5,6 +5,7 @@ package component
 import (
 	"context"
 	"image"
+	"image/color"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -544,5 +545,68 @@ func TestVisionCropImage_CachesRenderedPagesWithinBound(t *testing.T) {
 	}
 	if c, ok := cropper.(*visionPDFCropper); ok && c.pageCache.Len() != 0 {
 		t.Fatalf("pageCache Len after Close = %d, want 0", c.pageCache.Len())
+	}
+}
+
+type coloredVisionEngine struct {
+	mockVisionEngine
+	fill color.RGBA
+}
+
+func (e coloredVisionEngine) RenderPageImage(int, float64) (image.Image, error) {
+	img := image.NewRGBA(image.Rect(0, 0, 1200, 1200))
+	for y := 0; y < 1200; y++ {
+		for x := 0; x < 1200; x++ {
+			img.SetRGBA(x, y, e.fill)
+		}
+	}
+	return img, nil
+}
+
+func TestVisionCropImage_ExcludesDimmedEdgeContextBands(t *testing.T) {
+	oldFetcher := visionSourceFetcher
+	oldOpener := visionEngineOpener
+	t.Cleanup(func() {
+		visionSourceFetcher = oldFetcher
+		visionEngineOpener = oldOpener
+	})
+	visionSourceFetcher = func(context.Context, string, string) ([]byte, error) {
+		return []byte("%PDF-fake-engine-bytes"), nil
+	}
+	visionEngineOpener = func([]byte) (deepdoctype.PDFEngine, error) {
+		return coloredVisionEngine{
+			mockVisionEngine: mockVisionEngine{pageWidth: 400, pageHeight: 400},
+			fill:             color.RGBA{255, 0, 0, 255},
+		}, nil
+	}
+
+	cropper, err := newVisionImageCropper(context.Background(), nil, map[string]any{"bucket": "b", "path": "p"})
+	if err != nil {
+		t.Fatalf("newVisionImageCropper: %v", err)
+	}
+	defer cropper.Close()
+
+	// Region centered vertically with >120pt margin above and below so any
+	// leaked isEdge context bands would add ~732px at DlaScale=3.0.
+	item := map[string]any{
+		"_pdf_positions": [][]any{{1, 10.0, 100.0, 150.0, 240.0}},
+	}
+	img, err := cropper.Crop(context.Background(), item)
+	if err != nil {
+		t.Fatalf("Crop: %v", err)
+	}
+	if img == nil || img.Raster == nil {
+		t.Fatal("Crop returned nil raster")
+	}
+	bounds := img.Raster.Bounds()
+	// 90pt * 3 = 270px width/height + 6px stitch gap = 270x276 (no +732px bands).
+	if bounds.Dx() != 270 || bounds.Dy() != 276 {
+		t.Fatalf("VLM crop raster bounds = %v, want 270x276 (no dimmed edge bands)", bounds)
+	}
+	for _, y := range []int{0, bounds.Dy() - 7} {
+		r, g, b, _ := img.Raster.At(0, y).RGBA()
+		if uint8(r>>8) < 200 || uint8(g>>8) != 0 || uint8(b>>8) != 0 {
+			t.Errorf("row %d = (%d,%d,%d), want undimmed red", y, uint8(r>>8), uint8(g>>8), uint8(b>>8))
+		}
 	}
 }

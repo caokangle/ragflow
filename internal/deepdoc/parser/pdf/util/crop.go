@@ -630,9 +630,17 @@ func CropMediaSectionPositions(positions []pdf.Position, decodedImages map[int]i
 }
 
 func cropMediaSectionPositionsLimited(positions []pdf.Position, decodedImages map[int]image.Image, zoom float64, maxPixels int64) string {
+	return encodeCroppedImage(CropMediaSectionPositionsRasterLimited(positions, decodedImages, zoom, maxPixels))
+}
+
+// CropMediaSectionPositionsRasterLimited crops typed PDF positions for
+// image/table regions as a raw image.Image without 120pt dimmed context bands
+// (isEdge), sorted in page and reading order, and rejects the section before
+// rendering when the planned stitched raster exceeds maxPixels.
+func CropMediaSectionPositionsRasterLimited(positions []pdf.Position, decodedImages map[int]image.Image, zoom float64, maxPixels int64) image.Image {
 	plan, ok := buildSectionRasterPlan(positions, decodedImages, zoom)
 	if !ok {
-		return ""
+		return nil
 	}
 	body := plan.segments[:0]
 	for _, s := range plan.segments {
@@ -657,12 +665,12 @@ func cropMediaSectionPositionsLimited(positions []pdf.Position, decodedImages ma
 		return a.x0 < b.x0
 	})
 	if len(plan.segments) == 0 {
-		return ""
+		return nil
 	}
 	if !measureSectionRasterPlan(plan, decodedImages) || rasterPlanExceedsLimit(plan, maxPixels) {
-		return ""
+		return nil
 	}
-	return encodeCroppedImage(renderSectionRaster(plan, decodedImages))
+	return renderSectionRaster(plan, decodedImages)
 }
 
 // CropSectionPositionsRasterLimited rejects a section before rendering when

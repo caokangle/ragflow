@@ -366,6 +366,53 @@ func TestCropMediaSectionPositionsLimitedRejectsOversizedStitchBeforeCopy(t *tes
 	}
 }
 
+func TestCropMediaSectionPositionsRasterLimitedHasNoEdgeBands(t *testing.T) {
+	// At zoom=3 (DlaScale=3.0), top/bottom 120pt context bands would add
+	// ~732px of dimmed edge stripes. Media raster crops for VLM must exclude
+	// isEdge bands and keep only the clean body region.
+	page1x := map[int]image.Image{
+		0: makeTestPageImage(200, 800, color.RGBA{255, 0, 0, 255}),
+	}
+	pos := []pdf.Position{{PageNumbers: []int{0}, Left: 20, Right: 120, Top: 300, Bottom: 400}}
+	got1x := CropMediaSectionPositionsRasterLimited(pos, page1x, 1, defaultMaxChunkCropPixels)
+	if got1x == nil {
+		t.Fatal("expected non-nil media raster at zoom=1")
+	}
+	if b := got1x.Bounds(); b.Dx() != 100 || b.Dy() != 106 {
+		t.Fatalf("zoom=1 media raster bounds = %v, want 100x106 (no context bands)", b)
+	}
+
+	page3x := map[int]image.Image{
+		0: makeTestPageImage(600, 2400, color.RGBA{255, 0, 0, 255}),
+	}
+	got3x := CropMediaSectionPositionsRasterLimited(pos, page3x, 3, defaultMaxChunkCropPixels)
+	if got3x == nil {
+		t.Fatal("expected non-nil media raster at zoom=3")
+	}
+	if b := got3x.Bounds(); b.Dx() != 300 || b.Dy() != 306 {
+		t.Fatalf("zoom=3 media raster bounds = %v, want 300x306 (body only, without +732px dimmed edge bands)", b)
+	}
+	for _, y := range []int{0, got3x.Bounds().Dy() - 7} {
+		r, g, b, _ := got3x.At(0, y).RGBA()
+		if uint8(r>>8) < 200 || uint8(g>>8) != 0 || uint8(b>>8) != 0 {
+			t.Errorf("row %d = (%d,%d,%d), want undimmed red", y, uint8(r>>8), uint8(g>>8), uint8(b>>8))
+		}
+	}
+
+	// Oversized stitch must be rejected before reading source pixels.
+	counting := &accessCountingImage{bounds: image.Rect(0, 0, 400, 400)}
+	oversized := CropMediaSectionPositionsRasterLimited(
+		[]pdf.Position{{PageNumbers: []int{0}, Left: 0, Right: 200, Top: 0, Bottom: 100}},
+		map[int]image.Image{0: counting}, 1, 5_000,
+	)
+	if oversized != nil {
+		t.Fatalf("oversized media raster = %v, want nil", oversized.Bounds())
+	}
+	if counting.reads != 0 {
+		t.Fatalf("source pixel reads = %d, want 0 before rejecting oversized stitch", counting.reads)
+	}
+}
+
 func TestRotateImageCW(t *testing.T) {
 	// Create a 3x2 image with known colors: (0,0)=red, (1,0)=green, (2,0)=blue,
 	//                                    (0,1)=white, (1,1)=black, (2,1)=gray
