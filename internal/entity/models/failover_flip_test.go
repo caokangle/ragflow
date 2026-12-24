@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,11 +37,11 @@ import (
 type failoverFlipDriver struct {
 	*captureToolDriver
 	invoke func() error
-	calls  int
+	calls  atomic.Int32
 }
 
 func (d *failoverFlipDriver) ChatWithMessages(_ context.Context, _ string, _ []Message, _ *APIConfig, _ *ChatConfig, _ *common.ModelUsage) (*ChatResponse, error) {
-	d.calls++
+	d.calls.Add(1)
 	if d.invoke != nil {
 		if err := d.invoke(); err != nil {
 			return nil, err
@@ -50,7 +52,7 @@ func (d *failoverFlipDriver) ChatWithMessages(_ context.Context, _ string, _ []M
 }
 
 func (d *failoverFlipDriver) ChatStreamlyWithSender(_ context.Context, _ string, _ []Message, _ *APIConfig, _ *ChatConfig, _ *common.ModelUsage, sender func(*string, *string) error) error {
-	d.calls++
+	d.calls.Add(1)
 	if d.invoke != nil {
 		if err := d.invoke(); err != nil {
 			return err
@@ -114,8 +116,8 @@ func TestFailoverChainFlipReportsFailedMember(t *testing.T) {
 				if len(flipped) != 1 || flipped[0] != "member-a" {
 					t.Fatalf("flipped = %v, want exactly [member-a]", flipped)
 				}
-				if failed.calls != 1 || succeeded.calls != 1 {
-					t.Fatalf("calls: failed=%d succeeded=%d, want 1 and 1", failed.calls, succeeded.calls)
+				if failed.calls.Load() != 1 || succeeded.calls.Load() != 1 {
+					t.Fatalf("calls: failed=%d succeeded=%d, want 1 and 1", failed.calls.Load(), succeeded.calls.Load())
 				}
 			})
 		}
@@ -163,8 +165,8 @@ func TestFailoverChainFlipSkipsRequestSpecificFailures(t *testing.T) {
 			} else if _, gerr := model.Generate(t.Context(), messages); gerr != nil {
 				t.Fatal(gerr)
 			}
-			if failed.calls != 1 || anonymous.calls != 1 || succeeded.calls != 1 {
-				t.Fatalf("calls: %d/%d/%d, want 1/1/1", failed.calls, anonymous.calls, succeeded.calls)
+			if failed.calls.Load() != 1 || anonymous.calls.Load() != 1 || succeeded.calls.Load() != 1 {
+				t.Fatalf("calls: %d/%d/%d, want 1/1/1", failed.calls.Load(), anonymous.calls.Load(), succeeded.calls.Load())
 			}
 		})
 	}
@@ -211,10 +213,11 @@ func TestFailoverChainFlipSurvivesWithToolsCopy(t *testing.T) {
 			t.Fatalf("%s copy: flipped = %v, want exactly [member-a]", name, flipped)
 		}
 		flipped = nil
-		if failed.calls != 1 || succeeded.calls != 1 {
-			t.Fatalf("%s copy: calls: failed=%d succeeded=%d, want 1 and 1", name, failed.calls, succeeded.calls)
+		if failed.calls.Load() != 1 || succeeded.calls.Load() != 1 {
+			t.Fatalf("%s copy: calls: failed=%d succeeded=%d, want 1 and 1", name, failed.calls.Load(), succeeded.calls.Load())
 		}
-		failed.calls, succeeded.calls = 0, 0
+		failed.calls.Store(0)
+		succeeded.calls.Store(0)
 	}
 }
 
@@ -270,12 +273,17 @@ func TestFailoverChainFlipSkipsReceiverClosedStream(t *testing.T) {
 		return nil
 	}}
 	succeeded := &failoverFlipDriver{}
-	var flipped []string
+	var (
+		flipMu  sync.Mutex
+		flipped []string
+	)
 	model, err := NewFailoverEinoChatModelWithFlip([]*ChatModel{
 		{ModelDriver: blocked, ModelName: ptr("primary"), ModelID: "member-a"},
 		{ModelDriver: succeeded, ModelName: ptr("fallback"), ModelID: "member-b"},
 	}, nil, nil, func(_ context.Context, memberID string, _ error) {
+		flipMu.Lock()
 		flipped = append(flipped, memberID)
+		flipMu.Unlock()
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -291,13 +299,16 @@ func TestFailoverChainFlipSkipsReceiverClosedStream(t *testing.T) {
 	// The skip decision for member-a precedes the fallback attempt, so once
 	// the fallback is reached the verdict is final.
 	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && succeeded.calls == 0 {
+	for time.Now().Before(deadline) && succeeded.calls.Load() == 0 {
 		time.Sleep(time.Millisecond)
 	}
-	if succeeded.calls == 0 {
+	if succeeded.calls.Load() == 0 {
 		t.Fatal("fallback member was never reached")
 	}
-	if len(flipped) != 0 {
-		t.Fatalf("flipped = %v, want no flip when the receiver closed the stream", flipped)
+	flipMu.Lock()
+	gotFlipped := append([]string(nil), flipped...)
+	flipMu.Unlock()
+	if len(gotFlipped) != 0 {
+		t.Fatalf("flipped = %v, want no flip when the receiver closed the stream", gotFlipped)
 	}
 }
