@@ -455,6 +455,16 @@ func TestStripHistoryCitations(t *testing.T) {
 			in:   "[ID:0] Opening fact.\n  [ID:1] Indented fact.",
 			want: "Opening fact.\n  Indented fact.",
 		},
+		{
+			name: "explicit separators stripped while zero-separator code and pins preserved",
+			in:   "调用 getUser(id1) 与 arr[id0]，检测 (ID0)/(ID1) 引脚及 [guide](https://example.com) [ID:0][ID：1][ID 2] (ID:3) (ID 4)。",
+			want: "调用 getUser(id1) 与 arr[id0]，检测 (ID0)/(ID1) 引脚及 [guide](https://example.com)。",
+		},
+		{
+			name: "zero-separator code pins and markdown table untouched",
+			in:   "| Signal | Expr |\n| --- | --- |\n| (ID0)/(ID1) | getUser(id1) + arr[id0] [ID0] |",
+			want: "| Signal | Expr |\n| --- | --- |\n| (ID0)/(ID1) | getUser(id1) + arr[id0] [ID0] |",
+		},
 	}
 
 	for _, tc := range cases {

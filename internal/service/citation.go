@@ -478,29 +478,49 @@ func (f *citationStreamFilter) flush() string {
 var canonicalIDMarkerPattern = regexp.MustCompile(
 	`(?i)\[\s*ID\s*[:： ]*\s*[0-9\x{0660}-\x{0669}\x{06F0}-\x{06F9}]+\s*\]`)
 
+const (
+	historyIDDigits = `[0-9\x{0660}-\x{0669}\x{06F0}-\x{06F9}]+`
+	historyIDSep    = `(?:\s*[:：]\s*|\s+)`
+)
+
 var (
+	// historyBracketIDMarkerPattern matches [ID:0], [ID：1], and [ID 2],
+	// requiring an explicit separator after ID so code expressions such as
+	// arr[id0] stay untouched.
+	historyBracketIDMarkerPattern = regexp.MustCompile(
+		`(?i)\[\s*ID` + historyIDSep + historyIDDigits + `\s*\]`)
+	// historyRangeIDMarkerPattern matches range citations such as [ID:0-2],
+	// [ID：0-2], or [ID 0~2].
+	historyRangeIDMarkerPattern = regexp.MustCompile(
+		`(?i)\[\s*ID` + historyIDSep + historyIDDigits + `\s*[-–—~～]\s*` + historyIDDigits + `\s*\]`)
+	// historySlotIDMarkerPattern matches slot citations such as [ID:Slot 0],
+	// [ID slot 0], or [Slot 0].
+	historySlotIDMarkerPattern = regexp.MustCompile(
+		`(?i)\[\s*(?:ID` + historyIDSep + `)?slot\s+` + historyIDDigits + `\s*\]`)
 	// historyParenIDMarkerPattern matches parenthetical ID markers such as
-	// (ID:3), (ID: 12), and (**ID:5**).
+	// (ID:3), (ID：3), (ID 4), and (**ID:5**), while leaving calls and pin
+	// labels such as getUser(id1) and (ID0)/(ID1) untouched.
 	historyParenIDMarkerPattern = regexp.MustCompile(
-		`(?i)\(\s*\**\s*ID\s*[:： ]*\s*[0-9\x{0660}-\x{0669}\x{06F0}-\x{06F9}]+\s*\**\s*\)`)
-	// historyCornerIDMarkerPattern matches fullwidth-bracket ID markers such as 【ID:4】.
+		`(?i)\(\s*\**\s*ID` + historyIDSep + historyIDDigits + `\s*\**\s*\)`)
+	// historyCornerIDMarkerPattern matches fullwidth-bracket ID markers such
+	// as 【ID:4】, 【ID：4】, and 【ID 4】.
 	historyCornerIDMarkerPattern = regexp.MustCompile(
-		`(?i)【\s*\**\s*ID\s*[:： ]*\s*[0-9\x{0660}-\x{0669}\x{06F0}-\x{06F9}]+\s*\**\s*】`)
+		`(?i)【\s*\**\s*ID` + historyIDSep + historyIDDigits + `\s*\**\s*】`)
 	// historyMultiIDMarkerPattern matches comma-separated multi-ID markers
-	// such as [ID:0, ID:5] or [ID:0, 5].
+	// such as [ID:0, ID:5], [ID:0, 5], or [ID 0, ID 5].
 	historyMultiIDMarkerPattern = regexp.MustCompile(
-		`(?i)\[\s*ID\s*[:： ]*\s*[0-9\x{0660}-\x{0669}\x{06F0}-\x{06F9}]+(?:\s*[,，]\s*(?:ID\s*[:： ]*\s*)?[0-9\x{0660}-\x{0669}\x{06F0}-\x{06F9}]+)+\s*\]`)
+		`(?i)\[\s*ID` + historyIDSep + historyIDDigits + `(?:\s*[,，]\s*(?:ID` + historyIDSep + `)?` + historyIDDigits + `)+\s*\]`)
 	// historyCitationClusterPattern matches one or more adjacent history citation
 	// markers separated only by horizontal whitespace. It intentionally excludes
-	// bare "[N]" and "refN" patterns so years like "[2024]" and engineering
-	// designators like "REF1"/"REF2" stay intact.
+	// zero-separator forms (arr[id0], getUser(id1), (ID0)), bare "[N]" years
+	// ("[2024]"), and engineering designators ("REF1"/"REF2").
 	historyCitationClusterPattern = func() *regexp.Regexp {
 		single := "(?:" + strings.Join([]string{
 			citationMarkerRe.String(),
-			canonicalIDMarkerPattern.String(),
+			historyBracketIDMarkerPattern.String(),
 			historyMultiIDMarkerPattern.String(),
-			rangeCitationPattern.String(),
-			slotCitationPattern.String(),
+			historyRangeIDMarkerPattern.String(),
+			historySlotIDMarkerPattern.String(),
 			historyParenIDMarkerPattern.String(),
 			historyCornerIDMarkerPattern.String(),
 		}, "|") + ")"

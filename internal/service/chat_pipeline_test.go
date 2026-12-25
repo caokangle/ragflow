@@ -1754,16 +1754,31 @@ func TestKnowledgeTokenBudgetSubtractsTemplateCitationAndReserve(t *testing.T) {
 	kwargs := map[string]interface{}{"knowledge": strings.Repeat("caller knowledge ", 500)}
 	templateTokens := graph.NumTokensFromString("You are a helpful assistant. Answer from the knowledge base.\n ")
 	citationTokens := graph.NumTokensFromString(ragprompts.CitationPrompt(""))
-	if got, want := s.knowledgeTokenBudget(32768, template, kwargs, true, 4096), 32768-templateTokens-citationTokens-4096; got != want {
-		t.Errorf("quoted budget = %d, want %d", got, want)
+	imageRuleTokens := graph.NumTokensFromString(imageCitationRule)
+	if imageRuleTokens <= 0 {
+		t.Fatalf("imageCitationRule token count = %d, want > 0", imageRuleTokens)
 	}
-	if got, want := s.knowledgeTokenBudget(32768, template, kwargs, false, 4096), 32768-templateTokens-4096; got != want {
-		t.Errorf("unquoted budget = %d, want %d", got, want)
+
+	quotedNoImage := s.knowledgeTokenBudget(32768, template, kwargs, true, false, 4096)
+	if want := 32768 - templateTokens - citationTokens - 4096; quotedNoImage != want {
+		t.Errorf("quoted without image budget = %d, want %d", quotedNoImage, want)
+	}
+	quotedWithImage := s.knowledgeTokenBudget(32768, template, kwargs, true, true, 4096)
+	if want := quotedNoImage - imageRuleTokens; quotedWithImage != want {
+		t.Errorf("quoted with image budget = %d, want %d (diff=%d, imageRuleTokens=%d)", quotedWithImage, want, quotedNoImage-quotedWithImage, imageRuleTokens)
+	}
+	unquotedNoImage := s.knowledgeTokenBudget(32768, template, kwargs, false, false, 4096)
+	if want := 32768 - templateTokens - 4096; unquotedNoImage != want {
+		t.Errorf("unquoted without image budget = %d, want %d", unquotedNoImage, want)
+	}
+	unquotedWithImage := s.knowledgeTokenBudget(32768, template, kwargs, false, true, 4096)
+	if unquotedWithImage != unquotedNoImage {
+		t.Errorf("unquoted with image budget = %d, want %d (zero diff when quote=false)", unquotedWithImage, unquotedNoImage)
 	}
 	if _, ok := kwargs["knowledge"]; !ok {
 		t.Error("knowledgeTokenBudget must not change the caller's kwargs")
 	}
-	if got := s.knowledgeTokenBudget(100, strings.Repeat("word ", 200), nil, false, 25); got != 0 {
+	if got := s.knowledgeTokenBudget(100, strings.Repeat("word ", 200), nil, false, false, 25); got != 0 {
 		t.Errorf("a template larger than the window must leave no budget, got %d", got)
 	}
 }
@@ -1780,7 +1795,7 @@ func TestKnowledgeTokenBudgetSplitsAcrossKnowledgeInsertions(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			want := (32768 - graph.NumTokensFromString(tc.rendered) - 4096) / tc.insertions
-			if got := s.knowledgeTokenBudget(32768, tc.template, nil, false, 4096); got != want {
+			if got := s.knowledgeTokenBudget(32768, tc.template, nil, false, false, 4096); got != want {
 				t.Errorf("budget = %d, want %d", got, want)
 			}
 		})
@@ -1812,7 +1827,7 @@ func TestEmptyResponseReferenceOmitsChunksOutsideThePrompt(t *testing.T) {
 		},
 		"doc_aggs": []interface{}{map[string]interface{}{"doc_id": "d1", "doc_name": "a.pdf", "count": 1}},
 	}
-	budget := s.knowledgeTokenBudget(100, strings.Repeat("word ", 200), nil, true, 25)
+	budget := s.knowledgeTokenBudget(100, strings.Repeat("word ", 200), nil, true, hasAnyImageChunk(retrieved), 25)
 	knowledges := s.kbPrompt(retrieved, budget, true)
 	if !emptyResponseApplies(len(knowledges), "", false) {
 		t.Fatalf("budget %d kept %d passages, want the fallback to apply", budget, len(knowledges))
@@ -1855,7 +1870,7 @@ func fillWindowAndClamp(t *testing.T, window int, cfg *modelModule.ChatConfig, m
 	if kwargs == nil {
 		kwargs = map[string]interface{}{}
 	}
-	knowledges := s.kbPrompt(kbinfos, s.knowledgeTokenBudget(window, template, kwargs, true, reserve), true)
+	knowledges := s.kbPrompt(kbinfos, s.knowledgeTokenBudget(window, template, kwargs, true, hasAnyImageChunk(kbinfos), reserve), true)
 	if len(knowledges) == 0 || len(knowledges) == len(chunks) {
 		t.Fatalf("kept %d of %d passages; the retrieval must be cut by the budget", len(knowledges), len(chunks))
 	}
@@ -1875,6 +1890,52 @@ func fillWindowAndClamp(t *testing.T, window int, cfg *modelModule.ChatConfig, m
 func TestFullWindowRetrievalKeepsDefaultCompletionReserve(t *testing.T) {
 	if room := fillWindowAndClamp(t, 32768, &modelModule.ChatConfig{}, 0, fullWindowTemplate, nil); room < defaultCompletionReserve {
 		t.Errorf("completion room = %d tokens, want at least the %d-token reserve", room, defaultCompletionReserve)
+	}
+}
+
+func TestFullWindowImageRetrievalKeepsCompletionReserve(t *testing.T) {
+	s := NewChatPipelineService()
+	window := 32768
+	chunks := make([]map[string]interface{}, 0, 200)
+	for i := 0; i < 200; i++ {
+		ck := map[string]interface{}{
+			"content_with_weight": strings.Repeat(fmt.Sprintf("Passage %d: schematic node inspection notes. ", i), 35),
+			"docnm_kwd":           fmt.Sprintf("figure-%d.png", i),
+		}
+		if i == 0 {
+			ck["image_id"] = "kb1-img-0"
+			ck["doc_type_kwd"] = "image"
+		}
+		chunks = append(chunks, ck)
+	}
+	kbinfos := map[string]interface{}{"chunks": chunks}
+	if !hasAnyImageChunk(kbinfos) {
+		t.Fatal("expected hasAnyImageChunk=true")
+	}
+
+	cfg := &modelModule.ChatConfig{}
+	reserve := completionReserve(cfg, 0, window)
+	budget := s.knowledgeTokenBudget(window, fullWindowTemplate, nil, true, hasAnyImageChunk(kbinfos), reserve)
+	knowledges := s.kbPrompt(kbinfos, budget, true)
+	if len(knowledges) == 0 || len(knowledges) == len(chunks) {
+		t.Fatalf("kept %d of %d passages; retrieval must be cut by budget", len(knowledges), len(chunks))
+	}
+	kwargs := map[string]interface{}{"knowledge": "\n------\n" + strings.Join(knowledges, "\n\n------\n\n")}
+	messages := []map[string]interface{}{
+		{"role": "system", "content": s.formatPrompt(fullWindowTemplate, kwargs)},
+		{"role": "user", "content": "Show the original figure for passage 0."},
+	}
+	used, _ := s.messageFitIn(messages, int(float64(window)*0.95))
+	citationPrompt := buildCitationPrompt(kbinfos, knowledges, true)
+	if !strings.Contains(citationPrompt, imageCitationRule) {
+		t.Fatal("expected imageCitationRule in buildCitationPrompt")
+	}
+	citationTokens := graph.NumTokensFromString(citationPrompt)
+	if _, _, err := clampChatConfigMaxTokens(cfg, window, used+citationTokens); err != nil {
+		t.Fatalf("full-window image retrieval left no completion room: %v", err)
+	}
+	if room := window - used - citationTokens; room < defaultCompletionReserve {
+		t.Errorf("completion room = %d tokens, want at least %d", room, defaultCompletionReserve)
 	}
 }
 
