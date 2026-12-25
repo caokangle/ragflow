@@ -2037,3 +2037,117 @@ func TestVisionEnhancement_GroupFailoverDownsamplesForTighterContextAndUpdatesSt
 		}
 	})
 }
+
+func TestVisionEnhancement_LogsCompletedImageDispatchInfo(t *testing.T) {
+	t.Setenv(common.EnvVisionMaxImagePixels, "")
+	t.Setenv(common.EnvVisionMaxImageEdge, "")
+
+	encodePNG := func(w, h int) string {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, w, h))); err != nil {
+			t.Fatalf("encode %dx%d png: %v", w, h, err)
+		}
+		return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+	}
+
+	tests := []struct {
+		name          string
+		width         int
+		height        int
+		contextLength int
+		wantResized   bool
+	}{
+		{
+			name:          "normal image passes through lossless with resized=false",
+			width:         640,
+			height:        480,
+			contextLength: 16384,
+			wantResized:   false,
+		},
+		{
+			name:          "wide diagram downsamples within budget with resized=true",
+			width:         4000,
+			height:        1200,
+			contextLength: 8192,
+			wantResized:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			origLogger := common.Logger
+			t.Cleanup(func() { common.Logger = origLogger })
+			obsCore, logs := observer.New(zapcore.InfoLevel)
+			common.Logger = zap.New(obsCore)
+
+			resolver := func(_ context.Context, _ *gorm.DB, _ string, _ entity.ModelType) (modelModule.ModelDriver, string, string, *modelModule.APIConfig, int, error) {
+				return &visionEnhanceFakeDriver{}, "qwen3-vl", "", &modelModule.APIConfig{}, tt.contextLength, nil
+			}
+			invoker := &visionEnhanceCaptureInvoker{}
+			swapVisionGlobals(t, resolver, invoker.invoke, fakePrompt)
+
+			inlineURI := encodePNG(tt.width, tt.height)
+			dispatched := parser.ParseResult{
+				JSON: parser.MapsToItems([]map[string]any{{
+					"text":         "",
+					"image":        inlineURI,
+					"doc_type_kwd": "image",
+				}}),
+			}
+			res, handled, err := maybeDispatchVisionEnhancement(
+				t.Context(), dao.DB, utility.FileTypePDF, dispatched,
+				map[string]any{"tenant_id": "t1"}, visionSettings{}, progress.Window{},
+			)
+			if err != nil || !handled {
+				t.Fatalf("maybeDispatchVisionEnhancement: handled=%v err=%v", handled, err)
+			}
+			if len(res.Warnings) != 0 {
+				t.Fatalf("unexpected warnings: %v", res.Warnings)
+			}
+
+			entries := logs.FilterMessage("vision enhancement: VLM request completed").All()
+			if len(entries) != 1 {
+				t.Fatalf("expected 1 VLM completed info log, got %d", len(entries))
+			}
+			fields := entries[0].ContextMap()
+			if got, ok := fields["orig_width"].(int64); !ok || got != int64(tt.width) {
+				t.Fatalf("orig_width = %#v, want %d", fields["orig_width"], tt.width)
+			}
+			if got, ok := fields["orig_height"].(int64); !ok || got != int64(tt.height) {
+				t.Fatalf("orig_height = %#v, want %d", fields["orig_height"], tt.height)
+			}
+			sentW, okW := fields["sent_width"].(int64)
+			sentH, okH := fields["sent_height"].(int64)
+			if !okW || !okH || sentW <= 0 || sentH <= 0 {
+				t.Fatalf("sent_width=%#v sent_height=%#v, want positive ints", fields["sent_width"], fields["sent_height"])
+			}
+			if got, ok := fields["resized"].(bool); !ok || got != tt.wantResized {
+				t.Fatalf("resized = %#v, want %v", fields["resized"], tt.wantResized)
+			}
+			if tt.wantResized {
+				if sentW >= int64(tt.width) || sentH >= int64(tt.height) || sentW > 3200 || sentW*sentH > 2_457_600 {
+					t.Fatalf("resized dims %dx%d not within 8192 budget / 3200 edge", sentW, sentH)
+				}
+			} else if sentW != int64(tt.width) || sentH != int64(tt.height) {
+				t.Fatalf("unresized dims = %dx%d, want %dx%d", sentW, sentH, tt.width, tt.height)
+			}
+			if got, ok := fields["mime"].(string); !ok || got != "image/png" {
+				t.Fatalf("mime = %#v, want image/png", fields["mime"])
+			}
+			if got, ok := fields["sent_bytes"].(int64); !ok || got <= 0 {
+				t.Fatalf("sent_bytes = %#v, want > 0", fields["sent_bytes"])
+			}
+			if got, ok := fields["context_length"].(int64); !ok || got != int64(tt.contextLength) {
+				t.Fatalf("context_length = %#v, want %d", fields["context_length"], tt.contextLength)
+			}
+			if got, ok := fields["desc_len"].(int64); !ok || got != int64(len("a diagram of a pipeline")) {
+				t.Fatalf("desc_len = %#v, want %d", fields["desc_len"], len("a diagram of a pipeline"))
+			}
+			// Guard against leaking image base64 or description text in structured fields.
+			if len(fields) != 9 {
+				t.Fatalf("unexpected field count %d (want exactly 9 technical fields): %v", len(fields), fields)
+			}
+		})
+	}
+}

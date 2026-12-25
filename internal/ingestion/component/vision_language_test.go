@@ -109,3 +109,33 @@ func TestBuildFigureVisionPromptRendersLanguage(t *testing.T) {
 		t.Fatalf("prompt leaked the previous request language")
 	}
 }
+
+func TestBuildFigureVisionPromptVisualDiagramGuidance(t *testing.T) {
+	t.Chdir(t.TempDir())
+	prompt, err := buildFigureVisionPrompt("Chinese")
+	if err != nil {
+		t.Fatalf("buildFigureVisionPrompt: %v", err)
+	}
+
+	for _, unresolved := range []string{"{{ language }}", "{{language}}"} {
+		if strings.Contains(prompt, unresolved) {
+			t.Fatalf("prompt contains unresolved placeholder %q", unresolved)
+		}
+	}
+	for _, want := range []string{
+		"Write all descriptions and field values in Chinese.",
+		"flowcharts",
+		"technical schematics",
+		"equipment layout diagrams",
+		"color, shape, icon or symbol, and relative spatial position",
+		"connections, arrows, lines, pipes",
+		"- Visual Elements / Layout:",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("rendered figure prompt missing %q", want)
+		}
+	}
+	if strings.Contains(prompt, "Do NOT describe the figure as a chart, diagram, process") {
+		t.Errorf("rendered figure prompt still contains obsolete diagram prohibition")
+	}
+}

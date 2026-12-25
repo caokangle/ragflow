@@ -528,6 +528,17 @@ func describeImage(
 	if resp != nil && resp.Answer != nil {
 		vlmText = strings.TrimSpace(*resp.Answer)
 	}
+	common.Info("media dispatch image: VLM request completed",
+		zap.Int("orig_width", lastStats.OrigWidth),
+		zap.Int("orig_height", lastStats.OrigHeight),
+		zap.Int("sent_width", lastStats.SentWidth),
+		zap.Int("sent_height", lastStats.SentHeight),
+		zap.Bool("resized", lastStats.Resized),
+		zap.String("mime", lastStats.MIME),
+		zap.Int("sent_bytes", lastStats.SentBytes),
+		zap.Int("context_length", lastContextLength),
+		zap.Int("desc_len", len(vlmText)),
+	)
 
 	return vlmText, nil
 }

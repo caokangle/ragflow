@@ -32,6 +32,9 @@ import (
 	"time"
 
 	"github.com/glebarez/sqlite"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"gorm.io/gorm"
 
 	"ragflow/internal/common"
@@ -1290,4 +1293,116 @@ func TestDescribeImage_LocalPrepErrorDoesNotTriggerGroupFailover(t *testing.T) {
 			t.Fatalf("warnings = %q, must not report group exhaustion after terminal local prepErr", joined)
 		}
 	})
+}
+
+func TestMaybeDispatchImage_LogsCompletedVLMInfo(t *testing.T) {
+	t.Setenv(common.EnvVisionMaxImagePixels, "")
+	t.Setenv(common.EnvVisionMaxImageEdge, "")
+
+	tests := []struct {
+		name          string
+		width         int
+		height        int
+		contextLength int
+		wantResized   bool
+	}{
+		{
+			name:          "normal standalone image logs resized=false",
+			width:         640,
+			height:        480,
+			contextLength: 16384,
+			wantResized:   false,
+		},
+		{
+			name:          "oversized standalone diagram logs resized=true",
+			width:         4000,
+			height:        1600,
+			contextLength: 8192,
+			wantResized:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			origResolver := resolveTenantModelByType
+			origLogger := common.Logger
+			t.Cleanup(func() {
+				resolveTenantModelByType = origResolver
+				common.Logger = origLogger
+			})
+
+			obsCore, logs := observer.New(zapcore.InfoLevel)
+			common.Logger = zap.New(obsCore)
+
+			drv := &imagePromptCaptureDriver{}
+			resolveTenantModelByType = func(context.Context, *gorm.DB, string, entity.ModelType) (modelModule.ModelDriver, string, string, *modelModule.APIConfig, int, error) {
+				return drv, "qwen3-vl", "", &modelModule.APIConfig{}, tt.contextLength, nil
+			}
+
+			var buf bytes.Buffer
+			if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, tt.width, tt.height))); err != nil {
+				t.Fatalf("encode %dx%d png: %v", tt.width, tt.height, err)
+			}
+
+			setups := imageSwitchSetups(t, false)
+			res, dispatched, err := maybeDispatchImage(
+				t.Context(), parser.NewPictureParser(),
+				dao.DB,
+				utility.FileTypeVISUAL,
+				"diagram.png",
+				buf.Bytes(),
+				map[string]any{"tenant_id": "t1"},
+				setups,
+				true, visionSettings{},
+			)
+			if err != nil || !dispatched {
+				t.Fatalf("maybeDispatchImage: dispatched=%v err=%v", dispatched, err)
+			}
+			if len(res.Warnings) != 0 {
+				t.Fatalf("unexpected warnings: %v", res.Warnings)
+			}
+
+			entries := logs.FilterMessage("media dispatch image: VLM request completed").All()
+			if len(entries) != 1 {
+				t.Fatalf("expected 1 VLM completed info log, got %d", len(entries))
+			}
+			fields := entries[0].ContextMap()
+			if got, ok := fields["orig_width"].(int64); !ok || got != int64(tt.width) {
+				t.Fatalf("orig_width = %#v, want %d", fields["orig_width"], tt.width)
+			}
+			if got, ok := fields["orig_height"].(int64); !ok || got != int64(tt.height) {
+				t.Fatalf("orig_height = %#v, want %d", fields["orig_height"], tt.height)
+			}
+			sentW, okW := fields["sent_width"].(int64)
+			sentH, okH := fields["sent_height"].(int64)
+			if !okW || !okH || sentW <= 0 || sentH <= 0 {
+				t.Fatalf("sent_width=%#v sent_height=%#v, want positive ints", fields["sent_width"], fields["sent_height"])
+			}
+			if got, ok := fields["resized"].(bool); !ok || got != tt.wantResized {
+				t.Fatalf("resized = %#v, want %v", fields["resized"], tt.wantResized)
+			}
+			if tt.wantResized {
+				if sentW >= int64(tt.width) || sentH >= int64(tt.height) || sentW > 3200 || sentW*sentH > 2_457_600 {
+					t.Fatalf("resized dims %dx%d not within 8192 budget / 3200 edge", sentW, sentH)
+				}
+			} else if sentW != int64(tt.width) || sentH != int64(tt.height) {
+				t.Fatalf("unresized dims = %dx%d, want %dx%d", sentW, sentH, tt.width, tt.height)
+			}
+			if got, ok := fields["mime"].(string); !ok || got != "image/png" {
+				t.Fatalf("mime = %#v, want image/png", fields["mime"])
+			}
+			if got, ok := fields["sent_bytes"].(int64); !ok || got <= 0 {
+				t.Fatalf("sent_bytes = %#v, want > 0", fields["sent_bytes"])
+			}
+			if got, ok := fields["context_length"].(int64); !ok || got != int64(tt.contextLength) {
+				t.Fatalf("context_length = %#v, want %d", fields["context_length"], tt.contextLength)
+			}
+			if got, ok := fields["desc_len"].(int64); !ok || got != int64(len("captured")) {
+				t.Fatalf("desc_len = %#v, want %d", fields["desc_len"], len("captured"))
+			}
+			if len(fields) != 9 {
+				t.Fatalf("unexpected field count %d (want exactly 9 technical fields): %v", len(fields), fields)
+			}
+		})
+	}
 }

@@ -57,3 +57,50 @@ func TestEmbeddedLoaderMissingName(t *testing.T) {
 		t.Fatal("Load(no_such_template) succeeded, want error")
 	}
 }
+
+func TestVisionLLMFigureDescribePromptContract(t *testing.T) {
+	t.Chdir(t.TempDir())
+	got, err := (EmbeddedPromptLoader{}).Load("vision_llm_figure_describe_prompt")
+	if err != nil {
+		t.Fatalf("Load(vision_llm_figure_describe_prompt): %v", err)
+	}
+
+	requiredSnippets := []string{
+		"Write all descriptions and field values in {{ language }}.",
+		"bar charts",
+		"line graphs",
+		"pie charts",
+		"scatter plots",
+		"data tables",
+		"flowcharts",
+		"technical schematics",
+		"equipment layout diagrams",
+		"network diagrams",
+		"floorplans",
+		"UI screenshots",
+		"When in doubt, use MODE 2.",
+		"- Visual Elements / Layout:",
+		"left-to-right, top-to-bottom",
+		"color",
+		"shape",
+		"icon or symbol",
+		"relative spatial position",
+		"connections, arrows, lines, pipes",
+		"verbatim in their original language",
+	}
+	for _, want := range requiredSnippets {
+		if !strings.Contains(got, want) {
+			t.Errorf("vision_llm_figure_describe_prompt missing required guidance %q", want)
+		}
+	}
+
+	forbiddenSnippets := []string{
+		"Do NOT describe the figure as a chart, diagram, process, phase, or sequence",
+		"Do NOT interpret intent, behavior, workflows, gameplay rules, or processes.",
+	}
+	for _, banned := range forbiddenSnippets {
+		if strings.Contains(got, banned) {
+			t.Errorf("vision_llm_figure_describe_prompt still contains obsolete ban %q", banned)
+		}
+	}
+}

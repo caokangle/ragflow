@@ -569,8 +569,21 @@ func maybeDispatchVisionEnhancement(
 				failures[slot] = fmt.Sprintf("VLM request failed (%s): %v", finalStats.Summary(), ierr)
 				return
 			}
-			descriptions[slot] = extractVisionAnswer(resp)
-			if strings.TrimSpace(descriptions[slot]) == "" {
+			desc := extractVisionAnswer(resp)
+			descriptions[slot] = desc
+			descLen := len(strings.TrimSpace(desc))
+			common.Info("vision enhancement: VLM request completed",
+				zap.Int("orig_width", finalStats.OrigWidth),
+				zap.Int("orig_height", finalStats.OrigHeight),
+				zap.Int("sent_width", finalStats.SentWidth),
+				zap.Int("sent_height", finalStats.SentHeight),
+				zap.Bool("resized", finalStats.Resized),
+				zap.String("mime", finalStats.MIME),
+				zap.Int("sent_bytes", finalStats.SentBytes),
+				zap.Int("context_length", finalContextLength),
+				zap.Int("desc_len", descLen),
+			)
+			if descLen == 0 {
 				failures[slot] = "VLM returned an empty description"
 			}
 		}(slot, itemPrompt, resource.VLMData, resource.Stats, preparedContextLength)
