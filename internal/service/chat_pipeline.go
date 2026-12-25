@@ -1427,142 +1427,33 @@ func (s *ChatPipelineService) AsyncChat(
 
 			// Tool routing: use tool-loop method when tools are bound.
 			var driverErr error
+			var toolInThink bool
 			onToolDelta := func(answerDelta *string, reason *string) error {
-				// Tool streaming path:
-				// Wraps reasoning in <think></think> markers.
-				// inThink tracks local state to route reasoning vs answer.
-				var inThink bool
-				if answerDelta == nil || *answerDelta == "" {
-					return nil
-				}
-				text := *answerDelta
-				fullAnswer += text
-
-				if text == "<think>" {
-					inThink = true
-					if !send(AsyncChatResult{
-						Answer:       "",
-						Reference:    map[string]interface{}{},
-						AudioBinary:  nil,
-						CreatedAt:    float64(time.Now().Unix()),
-						Final:        false,
-						StartToThink: true,
-					}) {
-						return ctx.Err()
-					}
-					return nil
-				}
-				if text == "</think>" {
-					inThink = false
-					if !send(AsyncChatResult{
-						Answer:      "",
-						Reference:   map[string]interface{}{},
-						AudioBinary: nil,
-						CreatedAt:   float64(time.Now().Unix()),
-						Final:       false,
-						EndToThink:  true,
-					}) {
-						return ctx.Err()
-					}
-					return nil
-				}
-				if inThink {
-					// Reasoning text — route to Reasoning field so
-					// the SSE handler maps it to
-					// `delta.reasoning_content`.
-					if !send(AsyncChatResult{
-						Reasoning:   text,
-						Reference:   map[string]interface{}{},
-						AudioBinary: nil,
-						CreatedAt:   float64(time.Now().Unix()),
-						Final:       false,
-					}) {
-						return ctx.Err()
-					}
-				} else {
-					// Regular answer content
-					if !send(AsyncChatResult{
-						Answer:    text,
-						Reference: map[string]interface{}{},
-						CreatedAt: float64(time.Now().Unix()),
-						Final:     false,
-					}) {
-						return ctx.Err()
-					}
-				}
-				return nil
+				return processToolStreamDelta(ctx, thinkState, &toolInThink, &fullAnswer, answerDelta, send)
 			}
 			onDelta := func(answer *string, reason *string) error {
-				if reason != nil && *reason != "" {
-					if thinkState.EnterReasoning() {
-						if !send(AsyncChatResult{
+				return processChatStreamDelta(
+					ctx, thinkState, &fullAnswer, answer, reason,
+					func(text string) bool {
+						return send(AsyncChatResult{
+							Answer:    text,
+							Reference: map[string]interface{}{},
+							CreatedAt: float64(time.Now().Unix()),
+							Final:     false,
+						})
+					},
+					func(startToThink, endToThink bool) bool {
+						return send(AsyncChatResult{
 							Answer:       "",
 							Reference:    map[string]interface{}{},
 							AudioBinary:  nil,
 							CreatedAt:    float64(time.Now().Unix()),
 							Final:        false,
-							StartToThink: true,
-						}) {
-							return ctx.Err()
-						}
-					}
-					deltas := NextThinkDelta(thinkState, *reason, 16)
-					for _, d := range deltas {
-						if d.Kind == ThinkDeltaText && d.Value != "" {
-							fullAnswer += d.Value
-							if !send(AsyncChatResult{
-								Answer:    d.Value,
-								Reference: map[string]interface{}{},
-								CreatedAt: float64(time.Now().Unix()),
-								Final:     false,
-							}) {
-								return ctx.Err()
-							}
-						}
-					}
-				}
-				if isContentDelta(answer) {
-					if thinkState.ExitReasoning() {
-						for _, d := range FlushRemaining(thinkState) {
-							if d.Kind == ThinkDeltaText && d.Value != "" {
-								fullAnswer += d.Value
-								if !send(AsyncChatResult{
-									Answer:    d.Value,
-									Reference: map[string]interface{}{},
-									CreatedAt: float64(time.Now().Unix()),
-									Final:     false,
-								}) {
-									return ctx.Err()
-								}
-							}
-						}
-						if !send(AsyncChatResult{
-							Answer:      "",
-							Reference:   map[string]interface{}{},
-							AudioBinary: nil,
-							CreatedAt:   float64(time.Now().Unix()),
-							Final:       false,
-							EndToThink:  true,
-						}) {
-							return ctx.Err()
-						}
-					}
-					fullAnswer += *answer
-					deltas := BufferAnswerDelta(thinkState, *answer, 16)
-					for _, d := range deltas {
-						if d.Kind == ThinkDeltaText && d.Value != "" {
-							if !send(AsyncChatResult{
-								Answer:    d.Value,
-								Reference: map[string]interface{}{},
-								CreatedAt: float64(time.Now().Unix()),
-								Final:     false,
-							}) {
-								return ctx.Err()
-							}
-						}
-					}
-				}
-				return nil
+							StartToThink: startToThink,
+							EndToThink:   endToThink,
+						})
+					},
+				)
 			}
 			// Failover: a gp- group reference whose invocation fails before
 			// any delta reached the client (canRetry sees fullAnswer) flips
@@ -1581,6 +1472,7 @@ func (s *ChatPipelineService) AsyncChat(
 				func(ctx context.Context, model *modelModule.ChatModel) error {
 					fullAnswer = ""
 					thinkState = &ThinkStreamState{}
+					toolInThink = false
 					if model.ToolConfig != nil {
 						_, err := model.ChatStreamlyWithTools(ctx, prompt+prompt4citation, chatMessages, chatCfg, onToolDelta)
 						return err
@@ -1648,10 +1540,18 @@ func (s *ChatPipelineService) AsyncChat(
 				}
 			}
 
-			// Decorate and yield the final answer.
-			// Python uses state.full_text (raw text with <think> tags) as input
-			// to _extract_visible_answer → decorate_answer (dialog_service.py:914-920).
-			visibleAnswer := s.extractVisibleAnswer(thinkState.fullText)
+			// Decorate and yield the final answer from content-channel text
+			// so out-of-band reasoning tails can never truncate the answer.
+			visibleAnswer := thinkState.VisibleAnswer()
+			if visibleAnswer == "" && thinkState.fullText != "" {
+				common.WarnCtx(ctx, "AsyncChat: empty visible answer after non-empty stream",
+					zap.String("chat_id", chat.ID),
+					zap.String("llm_id", chat.LLMID),
+					zap.Int("full_text_bytes", len(thinkState.fullText)),
+					zap.Int("answer_text_bytes", len(thinkState.answerText)),
+					zap.Bool("has_content", thinkState.hasContent),
+				)
+			}
 
 			// Pass nil for ttsModel — audio was already produced per-delta.
 			final := s.decorateAnswer(ctx, visibleAnswer, kbinfos, prompt, questions, usedTokenCount, timer, embModel, chat.VectorSimilarityWeight, quote, nil, langfuseTraceID, llmModelConfig, chat.TenantID, kbTenantIDStrings(kbs), len(knowledges) > 0)
@@ -1935,79 +1835,29 @@ func (s *ChatPipelineService) AsyncChatSolo(
 			timer.Enter(common.PhaseGenerateAnswer)
 
 			onDelta := func(answer *string, reason *string) error {
-				if reason != nil && *reason != "" {
-					if thinkState.EnterReasoning() {
-						if !sendResult(AsyncChatResult{
+				return processChatStreamDelta(
+					ctx, thinkState, &fullAnswer, answer, reason,
+					func(text string) bool {
+						return sendResult(AsyncChatResult{
+							Answer:      text,
+							Reference:   map[string]interface{}{},
+							AudioBinary: s.synthesizeTTS(ctx, ttsModel, text),
+							CreatedAt:   float64(time.Now().Unix()),
+							Final:       false,
+						})
+					},
+					func(startToThink, endToThink bool) bool {
+						return sendResult(AsyncChatResult{
 							Answer:       "",
 							Reference:    map[string]interface{}{},
 							AudioBinary:  nil,
 							CreatedAt:    float64(time.Now().Unix()),
 							Final:        false,
-							StartToThink: true,
-						}) {
-							return ctx.Err()
-						}
-					}
-					deltas := NextThinkDelta(thinkState, *reason, 16)
-					for _, d := range deltas {
-						if d.Kind == ThinkDeltaText && d.Value != "" {
-							fullAnswer += d.Value
-							if !sendResult(AsyncChatResult{
-								Answer:      d.Value,
-								Reference:   map[string]interface{}{},
-								AudioBinary: s.synthesizeTTS(ctx, ttsModel, d.Value),
-								CreatedAt:   float64(time.Now().Unix()),
-								Final:       false,
-							}) {
-								return ctx.Err()
-							}
-						}
-					}
-				}
-				if isContentDelta(answer) {
-					if thinkState.ExitReasoning() {
-						for _, d := range FlushRemaining(thinkState) {
-							if d.Kind == ThinkDeltaText && d.Value != "" {
-								fullAnswer += d.Value
-								if !sendResult(AsyncChatResult{
-									Answer:      d.Value,
-									Reference:   map[string]interface{}{},
-									AudioBinary: s.synthesizeTTS(ctx, ttsModel, d.Value),
-									CreatedAt:   float64(time.Now().Unix()),
-									Final:       false,
-								}) {
-									return ctx.Err()
-								}
-							}
-						}
-						if !sendResult(AsyncChatResult{
-							Answer:      "",
-							Reference:   map[string]interface{}{},
-							AudioBinary: nil,
-							CreatedAt:   float64(time.Now().Unix()),
-							Final:       false,
-							EndToThink:  true,
-						}) {
-							return ctx.Err()
-						}
-					}
-					fullAnswer += *answer
-					deltas := BufferAnswerDelta(thinkState, *answer, 16)
-					for _, d := range deltas {
-						if d.Kind == ThinkDeltaText && d.Value != "" {
-							if !sendResult(AsyncChatResult{
-								Answer:      d.Value,
-								Reference:   map[string]interface{}{},
-								AudioBinary: s.synthesizeTTS(ctx, ttsModel, d.Value),
-								CreatedAt:   float64(time.Now().Unix()),
-								Final:       false,
-							}) {
-								return ctx.Err()
-							}
-						}
-					}
-				}
-				return nil
+							StartToThink: startToThink,
+							EndToThink:   endToThink,
+						})
+					},
+				)
 			}
 			// Failover: a gp- group reference whose invocation fails before
 			// any delta reached the client flips its current member inactive
@@ -2081,7 +1931,7 @@ func (s *ChatPipelineService) AsyncChatSolo(
 					return
 				}
 			}
-			finalAnswer := ExtractVisibleAnswer(thinkState.fullText)
+			finalAnswer := thinkState.VisibleAnswer()
 			if finalAnswer == "" {
 				finalAnswer = fullAnswer
 			}
@@ -3715,6 +3565,153 @@ func langfuseExtractTimeElapsed(prompt string) string {
 // extractVisibleAnswer mirrors Python's _extract_visible_answer.
 func (s *ChatPipelineService) extractVisibleAnswer(text string) string {
 	return ExtractVisibleAnswer(text)
+}
+
+// processChatStreamDelta handles one streaming LLM chunk for AsyncChat and
+// AsyncChatSolo with strict channel isolation between out-of-band reasoning
+// (delta.reasoning_content) and content (delta.content).
+func processChatStreamDelta(
+	ctx context.Context,
+	thinkState *ThinkStreamState,
+	fullAnswer *string,
+	answer *string,
+	reason *string,
+	sendText func(text string) bool,
+	sendMarker func(startToThink, endToThink bool) bool,
+) error {
+	if reason != nil && *reason != "" {
+		if !thinkState.inReasoning && thinkState.hasContent && strings.TrimSpace(*reason) == "" {
+			// Ignore trailing whitespace-only reasoning frames after content has
+			// started so we do not reopen an empty <think></think> block or emit
+			// spurious StartToThink/EndToThink markers.
+		} else {
+			if !thinkState.inReasoning {
+				for _, d := range FlushAnswerBuffer(thinkState) {
+					if d.Kind == ThinkDeltaText && d.Value != "" {
+						if !sendText(d.Value) {
+							return ctx.Err()
+						}
+					}
+				}
+			}
+			if thinkState.EnterReasoning() {
+				if !sendMarker(true, false) {
+					return ctx.Err()
+				}
+			}
+			deltas := BufferReasoningDelta(thinkState, *reason, 16)
+			for _, d := range deltas {
+				if d.Kind == ThinkDeltaText && d.Value != "" {
+					*fullAnswer += d.Value
+					if !sendText(d.Value) {
+						return ctx.Err()
+					}
+				}
+			}
+		}
+	}
+	if isContentDelta(answer) {
+		if thinkState.inReasoning {
+			for _, d := range FlushRemaining(thinkState) {
+				if d.Kind == ThinkDeltaText && d.Value != "" {
+					*fullAnswer += d.Value
+					if !sendText(d.Value) {
+						return ctx.Err()
+					}
+				}
+			}
+			thinkState.ExitReasoning()
+			if !sendMarker(false, true) {
+				return ctx.Err()
+			}
+		}
+		*fullAnswer += *answer
+		deltas := BufferAnswerDelta(thinkState, *answer, 16)
+		for _, d := range deltas {
+			if d.Kind == ThinkDeltaText && d.Value != "" {
+				if !sendText(d.Value) {
+					return ctx.Err()
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// processToolStreamDelta handles one streaming delta emitted by
+// ChatStreamlyWithTools, preserving toolInThink across frames and updating
+// thinkState so thinkState.VisibleAnswer() retains the full tool-path answer.
+func processToolStreamDelta(
+	ctx context.Context,
+	thinkState *ThinkStreamState,
+	toolInThink *bool,
+	fullAnswer *string,
+	answerDelta *string,
+	send func(AsyncChatResult) bool,
+) error {
+	if answerDelta == nil || *answerDelta == "" {
+		return nil
+	}
+	text := *answerDelta
+	*fullAnswer += text
+
+	if text == "<think>" {
+		*toolInThink = true
+		thinkState.EnterReasoning()
+		if !send(AsyncChatResult{
+			Answer:       "",
+			Reference:    map[string]interface{}{},
+			AudioBinary:  nil,
+			CreatedAt:    float64(time.Now().Unix()),
+			Final:        false,
+			StartToThink: true,
+		}) {
+			return ctx.Err()
+		}
+		return nil
+	}
+	if text == "</think>" {
+		*toolInThink = false
+		thinkState.ExitReasoning()
+		if !send(AsyncChatResult{
+			Answer:      "",
+			Reference:   map[string]interface{}{},
+			AudioBinary: nil,
+			CreatedAt:   float64(time.Now().Unix()),
+			Final:       false,
+			EndToThink:  true,
+		}) {
+			return ctx.Err()
+		}
+		return nil
+	}
+	if *toolInThink {
+		thinkState.recordReasoning(text)
+		// Reasoning text — route to Reasoning field so
+		// the SSE handler maps it to
+		// `delta.reasoning_content`.
+		if !send(AsyncChatResult{
+			Reasoning:   text,
+			Reference:   map[string]interface{}{},
+			AudioBinary: nil,
+			CreatedAt:   float64(time.Now().Unix()),
+			Final:       false,
+		}) {
+			return ctx.Err()
+		}
+	} else {
+		thinkState.recordAnswer(text)
+		// Regular answer content
+		if !send(AsyncChatResult{
+			Answer:    text,
+			Reference: map[string]interface{}{},
+			CreatedAt: float64(time.Now().Unix()),
+			Final:     false,
+		}) {
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 // -----------------------------------------------------------------------

@@ -340,3 +340,155 @@ func TestReasoningChannelWrapsThinkTags(t *testing.T) {
 		t.Errorf("ExtractVisibleAnswer(%q) = %q, want %q", state.fullText, got, wantVisible)
 	}
 }
+
+func TestBufferReasoningDelta_PreservesRepeatedShortWhitespaceFrames(t *testing.T) {
+	state := &ThinkStreamState{}
+	state.EnterReasoning()
+
+	frames := []string{"\n", "\n", " ", " ", "step-1", "\n", "\n", " ", " "}
+	var emitted strings.Builder
+	for _, f := range frames {
+		for _, d := range BufferReasoningDelta(state, f, 16) {
+			if d.Kind == ThinkDeltaText {
+				emitted.WriteString(d.Value)
+			}
+		}
+	}
+	for _, d := range FlushRemaining(state) {
+		if d.Kind == ThinkDeltaText {
+			emitted.WriteString(d.Value)
+		}
+	}
+	state.ExitReasoning()
+
+	want := strings.Join(frames, "")
+	if emitted.String() != want {
+		t.Fatalf("emitted reasoning = %q, want %q", emitted.String(), want)
+	}
+	if state.answerBuffer != "" || state.answerText != "" || state.hasContent {
+		t.Fatalf("reasoning leaked into answer channel: answerBuffer=%q answerText=%q hasContent=%v",
+			state.answerBuffer, state.answerText, state.hasContent)
+	}
+	if got := state.VisibleAnswer(); got != "" {
+		t.Fatalf("VisibleAnswer() for reasoning-only stream = %q, want empty", got)
+	}
+}
+
+func TestFlushAnswerBuffer_OnlyDrainsAnswerBuffer(t *testing.T) {
+	if got := FlushAnswerBuffer(nil); got != nil {
+		t.Fatalf("FlushAnswerBuffer(nil) = %+v, want nil", got)
+	}
+
+	state := &ThinkStreamState{}
+	_ = BufferReasoningDelta(state, "r-tail", 16)
+	_ = BufferAnswerDelta(state, "a-tail", 16)
+	state.closePending = true
+
+	flushed := FlushAnswerBuffer(state)
+	if len(flushed) != 1 || flushed[0].Kind != ThinkDeltaText || flushed[0].Value != "a-tail" {
+		t.Fatalf("FlushAnswerBuffer() = %+v, want single a-tail text delta", flushed)
+	}
+	if state.answerBuffer != "" {
+		t.Fatalf("answerBuffer not cleared: %q", state.answerBuffer)
+	}
+	if state.thinkBuffer != "r-tail" {
+		t.Fatalf("thinkBuffer disturbed: got %q, want r-tail", state.thinkBuffer)
+	}
+	if !state.closePending {
+		t.Fatal("closePending should remain untouched by FlushAnswerBuffer")
+	}
+	if second := FlushAnswerBuffer(state); second != nil {
+		t.Fatalf("second FlushAnswerBuffer() = %+v, want nil", second)
+	}
+}
+
+func TestVisibleAnswer_DualChannelIsolationAndFallbacks(t *testing.T) {
+	t.Run("nil state returns empty without panic", func(t *testing.T) {
+		var nilState *ThinkStreamState
+		if got := nilState.VisibleAnswer(); got != "" {
+			t.Fatalf("nil.VisibleAnswer() = %q, want empty", got)
+		}
+	})
+
+	t.Run("trailing reasoning block after content does not truncate answer", func(t *testing.T) {
+		state := &ThinkStreamState{}
+		state.EnterReasoning()
+		_ = BufferReasoningDelta(state, "initial reasoning", 16)
+		_ = FlushRemaining(state)
+		state.ExitReasoning()
+
+		want := strings.Repeat("正文回答内容ABC123", 73) + "END!!" // >880 bytes
+		_ = BufferAnswerDelta(state, want, 16)
+		_ = FlushAnswerBuffer(state)
+
+		// Even if an out-of-band reasoning block re-enters after content,
+		// VisibleAnswer must extract strictly from answerText.
+		state.EnterReasoning()
+		_ = BufferReasoningDelta(state, "\n\n", 16)
+		_ = FlushRemaining(state)
+		state.ExitReasoning()
+
+		if got := state.VisibleAnswer(); got != want {
+			t.Fatalf("VisibleAnswer() len=%d, want len=%d", len(got), len(want))
+		}
+	})
+
+	t.Run("pure thinking stream with zero content returns empty deterministically", func(t *testing.T) {
+		state := &ThinkStreamState{}
+		state.EnterReasoning()
+		_ = BufferReasoningDelta(state, "only thinking text", 16)
+
+		if got := state.VisibleAnswer(); got != "" {
+			t.Fatalf("VisibleAnswer() while still inReasoning = %q, want empty", got)
+		}
+		_ = FlushRemaining(state)
+		state.ExitReasoning()
+		if got := state.VisibleAnswer(); got != "" {
+			t.Fatalf("VisibleAnswer() after ExitReasoning = %q, want empty", got)
+		}
+	})
+
+	t.Run("content channel with embedded literal think tags strips inline think only", func(t *testing.T) {
+		state := &ThinkStreamState{}
+		_ = BufferAnswerDelta(state, "<think>inline reasoning</think>", 16)
+		_ = BufferAnswerDelta(state, "最终正文内容", 16)
+
+		state.EnterReasoning()
+		_ = BufferReasoningDelta(state, "late out-of-band reasoning", 16)
+		_ = FlushRemaining(state)
+		state.ExitReasoning()
+
+		if got := state.VisibleAnswer(); got != "最终正文内容" {
+			t.Fatalf("VisibleAnswer() = %q, want %q", got, "最终正文内容")
+		}
+	})
+
+	t.Run("legacy NextThinkDelta-only caller falls back to fullText", func(t *testing.T) {
+		state := &ThinkStreamState{}
+		_ = NextThinkDelta(state, "<think>legacy thought</think>legacy answer", 0)
+		if state.hasContent {
+			t.Fatal("NextThinkDelta should not mark hasContent")
+		}
+		if got := state.VisibleAnswer(); got != "legacy answer" {
+			t.Fatalf("VisibleAnswer() = %q, want %q", got, "legacy answer")
+		}
+	})
+
+	t.Run("FlushRemaining drains thinkBuffer before ExitReasoning closes block", func(t *testing.T) {
+		state := &ThinkStreamState{}
+		state.EnterReasoning()
+		if d := BufferReasoningDelta(state, "short thought", 16); len(d) != 0 {
+			t.Fatalf("expected short thought to buffer, got %+v", d)
+		}
+		flushed := FlushRemaining(state)
+		if len(flushed) != 1 || flushed[0].Kind != ThinkDeltaText || flushed[0].Value != "short thought" {
+			t.Fatalf("FlushRemaining() = %+v, want [short thought]", flushed)
+		}
+		if !state.ExitReasoning() {
+			t.Fatal("ExitReasoning() = false, want true")
+		}
+		if after := FlushRemaining(state); len(after) != 0 {
+			t.Fatalf("residual deltas leaked after ExitReasoning: %+v", after)
+		}
+	})
+}

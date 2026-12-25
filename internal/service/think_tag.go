@@ -34,6 +34,11 @@ var stripThinkReplacer = strings.NewReplacer("<think>", "", "</think>", "")
 type ThinkStreamState struct {
 	// fullText accumulates all text received so far.
 	fullText string
+	// answerText accumulates only content-channel (answer) deltas so out-of-band
+	// reasoning deltas can never truncate the final visible answer.
+	answerText string
+	// hasContent reports whether any content-channel delta has been recorded.
+	hasContent bool
 	// lastModelFull is the previous model-full snapshot for diffing
 	lastModelFull string
 	// inThink is true when we are currently inside a <think> block.
@@ -79,6 +84,40 @@ func (s *ThinkStreamState) ExitReasoning() bool {
 	s.inReasoning = false
 	s.fullText += "</think>"
 	return true
+}
+
+// VisibleAnswer returns the user-visible answer accumulated by the stream.
+// When content-channel deltas were recorded, it extracts only from answerText
+// so out-of-band reasoning deltas (including trailing or interleaved
+// delta.reasoning_content frames) can never truncate the answer. Callers that
+// only feed NextThinkDelta fall back to fullText for backward compatibility.
+func (s *ThinkStreamState) VisibleAnswer() string {
+	if s == nil {
+		return ""
+	}
+	if s.hasContent {
+		return ExtractVisibleAnswer(s.answerText)
+	}
+	if s.inReasoning {
+		return ""
+	}
+	return ExtractVisibleAnswer(s.fullText)
+}
+
+func (s *ThinkStreamState) recordReasoning(text string) {
+	if s == nil || text == "" {
+		return
+	}
+	s.fullText += text
+}
+
+func (s *ThinkStreamState) recordAnswer(text string) {
+	if s == nil || text == "" {
+		return
+	}
+	s.fullText += text
+	s.answerText += text
+	s.hasContent = true
 }
 
 // ThinkDeltaKind describes the type of a think-tag delta event.
@@ -377,6 +416,33 @@ func ExtractVisibleAnswer(raw string) string {
 	return stripThinkTags(common.StripThinkTrailing(raw))
 }
 
+// BufferReasoningDelta buffers an out-of-band reasoning delta (e.g.
+// delta.reasoning_content) directly into thinkBuffer without snapshot-prefix
+// deduplication so repeated short frames (such as "\n" or " ") are preserved
+// and kept physically isolated from answerBuffer and answerText.
+func BufferReasoningDelta(state *ThinkStreamState, text string, minTokens int) []ThinkDelta {
+	if state == nil || text == "" {
+		return nil
+	}
+	state.fullText += text
+	if out, kind := emitText(state, "think", text, minTokens); out != "" {
+		return []ThinkDelta{{Kind: kind, Value: out}}
+	}
+	return nil
+}
+
+// FlushAnswerBuffer drains only buffered answer-side text without touching
+// thinkBuffer or tag-closing state.
+func FlushAnswerBuffer(state *ThinkStreamState) []ThinkDelta {
+	if state == nil {
+		return nil
+	}
+	if piece := flushAnswerBufferInternal(state); piece.Value != "" {
+		return []ThinkDelta{piece}
+	}
+	return nil
+}
+
 // BufferAnswerDelta processes an answer delta through the think-state lifecycle.
 // When closePending is true, it first flushes the deferred think buffer and </think>
 // marker, then processes pendingAfterClose + the new answer text.
@@ -385,6 +451,8 @@ func BufferAnswerDelta(state *ThinkStreamState, text string, minTokens int) []Th
 		return nil
 	}
 	state.fullText += text
+	state.answerText += text
+	state.hasContent = true
 
 	var deltas []ThinkDelta
 	if state.closePending {
