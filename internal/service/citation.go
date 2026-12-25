@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // sentenceSplitRE splits text on Chinese / English / Arabic sentence-ending
@@ -476,3 +477,97 @@ func (f *citationStreamFilter) flush() string {
 // be removed from the answer without risking ordinary text like "[2024]".
 var canonicalIDMarkerPattern = regexp.MustCompile(
 	`(?i)\[\s*ID\s*[:： ]*\s*[0-9\x{0660}-\x{0669}\x{06F0}-\x{06F9}]+\s*\]`)
+
+var (
+	// historyParenIDMarkerPattern matches parenthetical ID markers such as
+	// (ID:3), (ID: 12), and (**ID:5**).
+	historyParenIDMarkerPattern = regexp.MustCompile(
+		`(?i)\(\s*\**\s*ID\s*[:： ]*\s*[0-9\x{0660}-\x{0669}\x{06F0}-\x{06F9}]+\s*\**\s*\)`)
+	// historyCornerIDMarkerPattern matches fullwidth-bracket ID markers such as 【ID:4】.
+	historyCornerIDMarkerPattern = regexp.MustCompile(
+		`(?i)【\s*\**\s*ID\s*[:： ]*\s*[0-9\x{0660}-\x{0669}\x{06F0}-\x{06F9}]+\s*\**\s*】`)
+	// historyMultiIDMarkerPattern matches comma-separated multi-ID markers
+	// such as [ID:0, ID:5] or [ID:0, 5].
+	historyMultiIDMarkerPattern = regexp.MustCompile(
+		`(?i)\[\s*ID\s*[:： ]*\s*[0-9\x{0660}-\x{0669}\x{06F0}-\x{06F9}]+(?:\s*[,，]\s*(?:ID\s*[:： ]*\s*)?[0-9\x{0660}-\x{0669}\x{06F0}-\x{06F9}]+)+\s*\]`)
+	// historyCitationClusterPattern matches one or more adjacent history citation
+	// markers separated only by horizontal whitespace. It intentionally excludes
+	// bare "[N]" and "refN" patterns so years like "[2024]" and engineering
+	// designators like "REF1"/"REF2" stay intact.
+	historyCitationClusterPattern = func() *regexp.Regexp {
+		single := "(?:" + strings.Join([]string{
+			citationMarkerRe.String(),
+			canonicalIDMarkerPattern.String(),
+			historyMultiIDMarkerPattern.String(),
+			rangeCitationPattern.String(),
+			slotCitationPattern.String(),
+			historyParenIDMarkerPattern.String(),
+			historyCornerIDMarkerPattern.String(),
+		}, "|") + ")"
+		return regexp.MustCompile(single + `(?:[ \t]*` + single + `)*`)
+	}()
+)
+
+func isHistoryCitationTrailingPunct(r rune) bool {
+	switch r {
+	case '.', ',', ';', ':', '?', '!', ')', ']',
+		'。', '，', '、', '；', '：', '？', '！', '）', '】':
+		return true
+	default:
+		return false
+	}
+}
+
+// stripHistoryCitations removes stale citation markers from prior assistant
+// turns before sending conversation history to the LLM, preventing the model
+// from echoing previous-turn [ID:n] indices onto the current turn's newly
+// numbered retrieval chunks. Ordinary bracketed numbers (e.g. "[2024]") and
+// engineering designators (e.g. "REF1", "REF2") are preserved.
+func stripHistoryCitations(text string) string {
+	if text == "" {
+		return text
+	}
+	matches := historyCitationClusterPattern.FindAllStringIndex(text, -1)
+	if len(matches) == 0 {
+		return text
+	}
+
+	var b strings.Builder
+	b.Grow(len(text))
+	last := 0
+	for _, m := range matches {
+		left := m[0]
+		for left > last && (text[left-1] == ' ' || text[left-1] == '\t') {
+			left--
+		}
+		right := m[1]
+		for right < len(text) && (text[right] == ' ' || text[right] == '\t') {
+			right++
+		}
+
+		atLineStart := left == 0 || text[left-1] == '\n' || text[left-1] == '\r'
+		atLineEnd := right == len(text) || text[right] == '\n' || text[right] == '\r'
+		nextIsPunct := false
+		if !atLineEnd {
+			r, _ := utf8.DecodeRuneInString(text[right:])
+			nextIsPunct = isHistoryCitationTrailingPunct(r)
+		}
+
+		b.WriteString(text[last:left])
+		switch {
+		case atLineStart:
+			if left < m[0] && !atLineEnd {
+				b.WriteString(text[left:m[0]])
+			}
+		case atLineEnd || nextIsPunct:
+			// Drop surrounding horizontal spaces left orphaned by marker removal.
+		default:
+			if left < m[0] || right > m[1] {
+				b.WriteByte(' ')
+			}
+		}
+		last = right
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}

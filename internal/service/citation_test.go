@@ -413,3 +413,55 @@ func TestCitationStreamFilterHoldsRefMarkersAcrossDeltas(t *testing.T) {
 		t.Fatalf("completed ref marker leaked into stream: %q", got)
 	}
 }
+
+func TestStripHistoryCitations(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "empty",
+			in:   "",
+			want: "",
+		},
+		{
+			name: "plain text unchanged",
+			in:   "See [2024] schematic for REF1 and REF2 pins.",
+			want: "See [2024] schematic for REF1 and REF2 pins.",
+		},
+		{
+			name: "canonical adjacent and Chinese punctuation",
+			in:   "H2 位于左上方 [ID:0][ID:1]，K4 位于右侧 [ID:0][ID:2]。",
+			want: "H2 位于左上方，K4 位于右侧。",
+		},
+		{
+			name: "range legacy and bracket variants",
+			in:   "A [ID:0-2] B ##0$$ C (ID:3) D 【ID:4】 E (**ID:5**) F [ID:0, ID:1] G [ID:Slot 0].",
+			want: "A B C D E F G.",
+		},
+		{
+			name: "preserves year brackets and engineering designators",
+			in:   "2024 版 [2024] 原理图中 REF1、REF2 与 VREF1 连接 U9 [ID:0][ID:3]；ref12 与 ref=12 也保留 (ID:4)。",
+			want: "2024 版 [2024] 原理图中 REF1、REF2 与 VREF1 连接 U9；ref12 与 ref=12 也保留。",
+		},
+		{
+			name: "preserves multiline indentation and markdown table",
+			in:   "  - H2 引脚 [ID:0][ID:1]\n  - K4 引脚 [ID:2]\n| Pin | Ref |\n| --- | --- |\n| REF1 | [2024] [ID:3] |",
+			want: "  - H2 引脚\n  - K4 引脚\n| Pin | Ref |\n| --- | --- |\n| REF1 | [2024] |",
+		},
+		{
+			name: "leading marker at line start",
+			in:   "[ID:0] Opening fact.\n  [ID:1] Indented fact.",
+			want: "Opening fact.\n  Indented fact.",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := stripHistoryCitations(tc.in); got != tc.want {
+				t.Errorf("stripHistoryCitations(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}

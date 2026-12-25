@@ -636,7 +636,7 @@ func (s *ChatPipelineService) convertMessagesToEino(ctx context.Context, modelTy
 			}
 			out = append(out, msg)
 		case "assistant":
-			out = append(out, schema.AssistantMessage(content, nil))
+			out = append(out, schema.AssistantMessage(stripHistoryCitations(content), nil))
 		default:
 			// system messages are stripped upstream; skip anything else.
 			continue

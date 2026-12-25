@@ -1134,7 +1134,7 @@ func (s *ChatPipelineService) AsyncChat(
 		systemTemplate, _ := promptConfig["system"].(string)
 		modelMaxOutput, _ := llmModelConfig["max_output"].(int)
 		reserve := completionReserve(chatCfg, modelMaxOutput, modelMaxTokens)
-		knowledges = s.kbPrompt(kbinfos, s.knowledgeTokenBudget(modelMaxTokens, systemTemplate, kwargs, quote, reserve))
+		knowledges = s.kbPrompt(kbinfos, s.knowledgeTokenBudget(modelMaxTokens, systemTemplate, kwargs, quote, reserve), quote)
 		common.Info("Phase 10: Build LLM Request")
 		common.Debug("Knowledge prompt",
 			zap.String("question", strings.Join(questions, " ")),
@@ -1210,14 +1210,7 @@ func (s *ChatPipelineService) AsyncChat(
 		}
 
 		// Build citation prompt if quoting is enabled.
-		prompt4citation := ""
-		if len(knowledges) > 0 && quote {
-			// Python's citation_prompt() (generator.py:226) renders
-			// citation_prompt.md — the full rules with examples, which the agent
-			// path already reads from the same embedded copy. The standard path
-			// used a ~380-char paraphrase of it.
-			prompt4citation = ragprompts.CitationPrompt("")
-		}
+		prompt4citation := buildCitationPrompt(kbinfos, knowledges, quote)
 
 		if prompt4citation != "" {
 			common.Info("Citation prompt built",
@@ -1251,11 +1244,11 @@ func (s *ChatPipelineService) AsyncChat(
 			if i < len(messages)-1 {
 				llmMessage["files"] = m["files"]
 			}
-			content := llmMessage["content"]
-			if contentStr, ok := content.(string); ok {
-				content = cleanCitationMarkers(contentStr)
+			if role == "assistant" {
+				if contentStr, ok := llmMessage["content"].(string); ok {
+					llmMessage["content"] = stripHistoryCitations(contentStr)
+				}
 			}
-			llmMessage["content"] = content
 			llmMessages = append(llmMessages, llmMessage)
 		}
 		if attachments != "" && len(llmMessages) > 0 {
@@ -1754,11 +1747,11 @@ func (s *ChatPipelineService) AsyncChatSolo(
 				}
 			}
 			llmMessage := normalizeLLMMessage(m)
-			content := llmMessage["content"]
-			if contentStr, ok := content.(string); ok {
-				content = cleanCitationMarkers(contentStr)
+			if role == "assistant" {
+				if contentStr, ok := llmMessage["content"].(string); ok {
+					llmMessage["content"] = stripHistoryCitations(contentStr)
+				}
 			}
-			llmMessage["content"] = content
 			msg = append(msg, llmMessage)
 		}
 		// Append text attachments to the last user message (no separator).
@@ -2872,10 +2865,99 @@ func (s *ChatPipelineService) enrichChunksWithMetadata(ctx context.Context, kbin
 	s.MetadataSvc.EnrichChunksWithDocMetadata(ctx, chunks, tenantID, fields)
 }
 
+// imageCitationRule is appended to prompt4citation only when quoting is enabled
+// and at least one knowledge block in the prompt has an attached image.
+const imageCitationRule = "\n\nIMPORTANT (Attached Images): Knowledge blocks marked with `Image:` have an associated original image. " +
+	"When you cite such a block with [ID:i], the system automatically attaches and displays the original image to the user. " +
+	"NEVER claim that the knowledge base lacks the original image, that you cannot attach or display original images, or ask the user to upload an image. " +
+	"When the question involves diagrams, figures, visual details, or requests the original image and `Image:` blocks are present, prefer citing the relevant `Image:` block's [ID:i]."
+
+func chunkContent(ck map[string]interface{}) string {
+	if c := getMapString(ck, "content_with_weight"); c != "" {
+		return c
+	}
+	return getMapString(ck, "content")
+}
+
+func chunkImageID(ck map[string]interface{}) string {
+	if id := strings.TrimSpace(getMapString(ck, "image_id")); id != "" {
+		return id
+	}
+	return strings.TrimSpace(getMapString(ck, "img_id"))
+}
+
+func isImageDocType(ck map[string]interface{}) bool {
+	for _, key := range []string{"doc_type_kwd", "doc_type"} {
+		v, ok := ck[key]
+		if !ok || v == nil {
+			continue
+		}
+		switch val := v.(type) {
+		case string:
+			if strings.EqualFold(strings.TrimSpace(val), "image") {
+				return true
+			}
+		case []string:
+			for _, item := range val {
+				if strings.EqualFold(strings.TrimSpace(item), "image") {
+					return true
+				}
+			}
+		case []interface{}:
+			for _, item := range val {
+				if s, ok := item.(string); ok && strings.EqualFold(strings.TrimSpace(s), "image") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// hasIncludedImageChunk reports whether any of the first kept non-empty chunks
+// in kbinfos carries an associated image ID.
+func hasIncludedImageChunk(kbinfos map[string]interface{}, kept int) bool {
+	if kept <= 0 {
+		return false
+	}
+	chunksRaw, ok := kbinfos["chunks"].([]map[string]interface{})
+	if !ok || len(chunksRaw) == 0 {
+		return false
+	}
+	seen := 0
+	for _, ck := range chunksRaw {
+		if chunkContent(ck) == "" {
+			continue
+		}
+		if chunkImageID(ck) != "" {
+			return true
+		}
+		seen++
+		if seen >= kept {
+			break
+		}
+	}
+	return false
+}
+
+func buildCitationPrompt(kbinfos map[string]interface{}, knowledges []string, quote bool) string {
+	if len(knowledges) == 0 || !quote {
+		return ""
+	}
+	// Python's citation_prompt() (generator.py:226) renders citation_prompt.md —
+	// the full rules with examples, which the agent path already reads from the
+	// same embedded copy.
+	prompt := ragprompts.CitationPrompt("")
+	if hasIncludedImageChunk(kbinfos, len(knowledges)) {
+		prompt += imageCitationRule
+	}
+	return prompt
+}
+
 // kbPrompt builds knowledge prompt blocks from retrieved chunks, keeping
 // blocks until their tokens, headers included, pass 97% of maxTokens. A
 // non-positive maxTokens leaves no room for any block.
-func (s *ChatPipelineService) kbPrompt(kbinfos map[string]interface{}, maxTokens int) []string {
+func (s *ChatPipelineService) kbPrompt(kbinfos map[string]interface{}, maxTokens int, quote bool) []string {
 	chunksRaw, ok := kbinfos["chunks"].([]map[string]interface{})
 	if !ok || len(chunksRaw) == 0 || maxTokens <= 0 {
 		return nil
@@ -2884,7 +2966,7 @@ func (s *ChatPipelineService) kbPrompt(kbinfos map[string]interface{}, maxTokens
 	var result []string
 	usedTokenCount := 0
 	for i, ck := range chunksRaw {
-		c := getMapString(ck, "content_with_weight", "content")
+		c := chunkContent(ck)
 		if c == "" {
 			continue
 		}
@@ -2896,6 +2978,15 @@ func (s *ChatPipelineService) kbPrompt(kbinfos map[string]interface{}, maxTokens
 		cnt := fmt.Sprintf("\nID: %d", i)
 		cnt += drawNode("Title", getMapString(ck, "docnm_kwd", "document_name"))
 		cnt += drawNode("URL", getMapString(ck, "url"))
+		if quote {
+			if imageID := chunkImageID(ck); imageID != "" {
+				if isImageDocType(ck) {
+					cnt += drawNode("Image", fmt.Sprintf("Original figure attached (citing [ID:%d] automatically attaches the original image for the user)", i))
+				} else {
+					cnt += drawNode("Image", fmt.Sprintf("Associated image attached (citing [ID:%d] automatically attaches the image for the user)", i))
+				}
+			}
+		}
 		if meta, ok := ck["document_metadata"].(map[string]interface{}); ok {
 			keys := make([]string, 0, len(meta))
 			for k := range meta {

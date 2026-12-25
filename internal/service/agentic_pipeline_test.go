@@ -76,3 +76,36 @@ func TestAgenticOnDeltaCloseThinkingEndsUnclosedBlock(t *testing.T) {
 		t.Fatalf("unexpected emitted sequence: %+v", emitted)
 	}
 }
+
+func TestConvertMessagesToEinoStripsAssistantHistoryCitations(t *testing.T) {
+	turn1User := "请检查 [ID:0] 与 REF1"
+	turn1Assistant := "参见 [2024] 文档，REF1 和 REF2 位于 H2 [ID:0][ID:1]、[ID:0-2] ##0$$ (ID:3) 【ID:4】。"
+	turn2User := "请指出主图位置"
+
+	messages := []map[string]interface{}{
+		{"role": "user", "content": turn1User},
+		{"role": "assistant", "content": turn1Assistant},
+		{"role": "user", "content": turn2User},
+	}
+
+	got, err := (&ChatPipelineService{}).convertMessagesToEino(t.Context(), "chat", messages)
+	if err != nil {
+		t.Fatalf("convertMessagesToEino failed: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("len(got) = %d, want 3", len(got))
+	}
+	if got[0].Content != turn1User {
+		t.Errorf("user turn 1 modified: got %q, want %q", got[0].Content, turn1User)
+	}
+	wantAssistant := "参见 [2024] 文档，REF1 和 REF2 位于 H2、。"
+	if got[1].Content != wantAssistant {
+		t.Errorf("assistant turn 1 = %q, want %q", got[1].Content, wantAssistant)
+	}
+	if got[2].Content != turn2User {
+		t.Errorf("user turn 2 modified: got %q, want %q", got[2].Content, turn2User)
+	}
+	if messages[0]["content"] != turn1User || messages[1]["content"] != turn1Assistant || messages[2]["content"] != turn2User {
+		t.Errorf("convertMessagesToEino mutated caller messages slice: %+v", messages)
+	}
+}

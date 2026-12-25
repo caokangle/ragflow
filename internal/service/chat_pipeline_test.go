@@ -21,9 +21,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1791,7 +1794,7 @@ func TestKBPromptKeepsNoPassageWithoutBudget(t *testing.T) {
 		{"content_with_weight": "The amendment takes effect next year.", "docnm_kwd": "b.pdf"},
 	}}
 	for _, budget := range []int{0, -1} {
-		if got := s.kbPrompt(kbinfos, budget); len(got) != 0 {
+		if got := s.kbPrompt(kbinfos, budget, true); len(got) != 0 {
 			t.Errorf("kbPrompt(budget %d) kept %d passages, want none", budget, len(got))
 		}
 	}
@@ -1810,7 +1813,7 @@ func TestEmptyResponseReferenceOmitsChunksOutsideThePrompt(t *testing.T) {
 		"doc_aggs": []interface{}{map[string]interface{}{"doc_id": "d1", "doc_name": "a.pdf", "count": 1}},
 	}
 	budget := s.knowledgeTokenBudget(100, strings.Repeat("word ", 200), nil, true, 25)
-	knowledges := s.kbPrompt(retrieved, budget)
+	knowledges := s.kbPrompt(retrieved, budget, true)
 	if !emptyResponseApplies(len(knowledges), "", false) {
 		t.Fatalf("budget %d kept %d passages, want the fallback to apply", budget, len(knowledges))
 	}
@@ -1852,7 +1855,7 @@ func fillWindowAndClamp(t *testing.T, window int, cfg *modelModule.ChatConfig, m
 	if kwargs == nil {
 		kwargs = map[string]interface{}{}
 	}
-	knowledges := s.kbPrompt(kbinfos, s.knowledgeTokenBudget(window, template, kwargs, true, reserve))
+	knowledges := s.kbPrompt(kbinfos, s.knowledgeTokenBudget(window, template, kwargs, true, reserve), true)
 	if len(knowledges) == 0 || len(knowledges) == len(chunks) {
 		t.Fatalf("kept %d of %d passages; the retrieval must be cut by the budget", len(knowledges), len(chunks))
 	}
@@ -2562,5 +2565,192 @@ func TestAsyncChat_ContextCancellationTerminatesGoroutine(t *testing.T) {
 		case <-timeout:
 			t.Fatal("AsyncChat goroutine leaked: did not terminate when context was cancelled")
 		}
+	}
+}
+
+func TestCitationPromptImageRule(t *testing.T) {
+	base := ragprompts.CitationPrompt("")
+
+	t.Run("no image chunks does not append rule", func(t *testing.T) {
+		kbinfos := map[string]interface{}{
+			"chunks": []map[string]interface{}{
+				{"content_with_weight": "text only", "image_id": ""},
+			},
+		}
+		got := buildCitationPrompt(kbinfos, []string{"block-0"}, true)
+		if got != base {
+			t.Errorf("expected base citation prompt without image rule")
+		}
+	})
+
+	t.Run("image_id chunk with quote=true appends image rule", func(t *testing.T) {
+		kbinfos := map[string]interface{}{
+			"chunks": []map[string]interface{}{
+				{"content_with_weight": "compiled text"},
+				{"content_with_weight": "figure text", "image_id": "kb1-img-1", "doc_type_kwd": "image"},
+			},
+		}
+		got := buildCitationPrompt(kbinfos, []string{"block-0", "block-1"}, true)
+		if got != base+imageCitationRule {
+			t.Errorf("expected base + imageCitationRule, got suffix %q", strings.TrimPrefix(got, base))
+		}
+	})
+
+	t.Run("img_id chunk with quote=true appends image rule", func(t *testing.T) {
+		kbinfos := map[string]interface{}{
+			"chunks": []map[string]interface{}{
+				{"content_with_weight": "figure text", "img_id": "kb1-img-2"},
+			},
+		}
+		got := buildCitationPrompt(kbinfos, []string{"block-0"}, true)
+		if got != base+imageCitationRule {
+			t.Errorf("expected base + imageCitationRule for img_id chunk")
+		}
+	})
+
+	t.Run("truncated image chunk outside kept knowledges does not append rule", func(t *testing.T) {
+		kbinfos := map[string]interface{}{
+			"chunks": []map[string]interface{}{
+				{"content_with_weight": "text only"},
+				{"content_with_weight": "figure text", "image_id": "kb1-img-1"},
+			},
+		}
+		got := buildCitationPrompt(kbinfos, []string{"block-0"}, true)
+		if got != base {
+			t.Errorf("truncated image chunk must not append image rule")
+		}
+	})
+
+	t.Run("quote=false returns empty even with image chunks", func(t *testing.T) {
+		kbinfos := map[string]interface{}{
+			"chunks": []map[string]interface{}{
+				{"content_with_weight": "figure text", "image_id": "kb1-img-1"},
+			},
+		}
+		if got := buildCitationPrompt(kbinfos, []string{"block-0"}, false); got != "" {
+			t.Errorf("quote=false returned %q, want empty", got)
+		}
+	})
+
+	t.Run("empty knowledges returns empty", func(t *testing.T) {
+		kbinfos := map[string]interface{}{
+			"chunks": []map[string]interface{}{
+				{"content_with_weight": "figure text", "image_id": "kb1-img-1"},
+			},
+		}
+		if got := buildCitationPrompt(kbinfos, nil, true); got != "" {
+			t.Errorf("empty knowledges returned %q, want empty", got)
+		}
+	})
+}
+
+func TestChatPipelineStripsAssistantHistoryCitations(t *testing.T) {
+	type capturedMsg struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	}
+
+	turn1User := "请核对 [ID:0] 与 REF1 的连接"
+	turn1Assistant := "2024 版 [2024] 显示 H2 [ID:0][ID:1]、K4 [ID:0-2] 与 REF1、REF2 相关 ##0$$ (ID:3) 【ID:4】。"
+	wantCleanedAssistant := "2024 版 [2024] 显示 H2、K4 与 REF1、REF2 相关。"
+	turn2User := "继续定位它们在主图中的位置，保留 REF2 和 [ID:9] 文本"
+
+	for _, tc := range []struct {
+		name string
+		solo bool
+	}{
+		{name: "AsyncChat KB path", solo: false},
+		{name: "AsyncChatSolo path", solo: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu           sync.Mutex
+				capturedMsgs []capturedMsg
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Messages []capturedMsg `json:"messages"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Errorf("decode LLM request: %v", err)
+				}
+				mu.Lock()
+				capturedMsgs = req.Messages
+				mu.Unlock()
+
+				w.Header().Set("Content-Type", "text/event-stream")
+				flusher, _ := w.(http.Flusher)
+				writeOpenAISSEChunk(t, w, map[string]interface{}{"content": "已定位完成"}, nil, nil)
+				writeOpenAISSEChunk(t, w, map[string]interface{}{}, "stop", map[string]interface{}{
+					"prompt_tokens":     20,
+					"completion_tokens": 5,
+					"total_tokens":      25,
+				})
+				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}))
+			defer srv.Close()
+
+			setupOpenAICompatStreamTestDB(t, srv.URL)
+			chat := dialForTest("deepseek-flash@OpenAI-API-Compatible")
+			if tc.solo {
+				chat.KBIDs = nil
+			} else {
+				chat.KBIDs = entity.JSONSlice{"kb-1"}
+				chat.PromptConfig["system"] = "Answer using {knowledge}"
+				chat.PromptConfig["empty_response"] = ""
+			}
+
+			messages := []map[string]interface{}{
+				{"role": "user", "content": turn1User},
+				{"role": "assistant", "content": turn1Assistant},
+				{"role": "user", "content": turn2User},
+			}
+
+			ctx := serviceTestContext(t, "user-1", "tenant-1")
+			var (
+				results <-chan AsyncChatResult
+				err     error
+			)
+			if tc.solo {
+				results, err = NewChatPipelineService().AsyncChatSolo(ctx, chat, messages, true, nil)
+			} else {
+				results, err = NewChatPipelineService().AsyncChat(ctx, chat, messages, true, map[string]interface{}{"quote": false})
+			}
+			if err != nil {
+				t.Fatalf("pipeline call failed: %v", err)
+			}
+			for range results {
+			}
+
+			mu.Lock()
+			got := append([]capturedMsg(nil), capturedMsgs...)
+			mu.Unlock()
+
+			// Skip leading system message and verify user/assistant history.
+			var nonSystem []capturedMsg
+			for _, m := range got {
+				if m.Role != "system" {
+					nonSystem = append(nonSystem, m)
+				}
+			}
+			if len(nonSystem) != 3 {
+				t.Fatalf("captured non-system messages = %d, want 3: %+v", len(nonSystem), nonSystem)
+			}
+			if nonSystem[0].Role != "user" || nonSystem[0].Content != turn1User {
+				t.Errorf("turn 1 user changed: got %+v, want %q", nonSystem[0], turn1User)
+			}
+			if nonSystem[1].Role != "assistant" || nonSystem[1].Content != wantCleanedAssistant {
+				t.Errorf("turn 1 assistant = %q, want %q", nonSystem[1].Content, wantCleanedAssistant)
+			}
+			if nonSystem[2].Role != "user" || nonSystem[2].Content != turn2User {
+				t.Errorf("turn 2 user changed: got %+v, want %q", nonSystem[2], turn2User)
+			}
+			if messages[0]["content"] != turn1User || messages[1]["content"] != turn1Assistant || messages[2]["content"] != turn2User {
+				t.Errorf("caller messages slice was mutated: %+v", messages)
+			}
+		})
 	}
 }

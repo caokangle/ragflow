@@ -168,7 +168,7 @@ func TestKBPromptRendersPythonBlockShape(t *testing.T) {
 		},
 	}
 
-	blocks := svc.kbPrompt(map[string]interface{}{"chunks": chunks}, 8000)
+	blocks := svc.kbPrompt(map[string]interface{}{"chunks": chunks}, 8000, true)
 	if len(blocks) != 2 {
 		t.Fatalf("blocks = %d, want 2", len(blocks))
 	}
@@ -191,5 +191,76 @@ func TestKBPromptRendersPythonBlockShape(t *testing.T) {
 	}
 	if strings.Contains(second, "\n标题.docx") || strings.Contains(second, "a\nb") {
 		t.Errorf("block 1 kept raw newlines in a single-line field: %q", second)
+	}
+}
+
+func TestKBPromptAnnotatesImageChunks(t *testing.T) {
+	svc := &ChatPipelineService{}
+	chunks := []map[string]interface{}{
+		{
+			"id":                  "plain-text",
+			"docnm_kwd":           "规范.docx",
+			"content_with_weight": "纯文本片段",
+		},
+		{
+			"id":                  "main-figure-image-id",
+			"docnm_kwd":           "Plain.png",
+			"image_id":            "kb1-img-1",
+			"doc_type_kwd":        "image",
+			"content_with_weight": "主图描述 A",
+		},
+		{
+			"id":                  "main-figure-img-id",
+			"docnm_kwd":           "Plain2.png",
+			"image_id":            "",
+			"img_id":              "kb1-img-2",
+			"doc_type_kwd":        []interface{}{"image"},
+			"content_with_weight": "主图描述 B",
+		},
+		{
+			"id":                  "associated-text-image",
+			"docnm_kwd":           "manual.pdf",
+			"image_id":            "kb1-img-3",
+			"doc_type_kwd":        "text",
+			"content_with_weight": "带配图文本",
+		},
+		{
+			"id":                  "associated-text-img-id",
+			"docnm_kwd":           "manual2.pdf",
+			"img_id":              "kb1-img-4",
+			"content_with_weight": "带配图文本 2",
+		},
+	}
+
+	kbinfos := map[string]interface{}{"chunks": chunks}
+
+	quoted := svc.kbPrompt(kbinfos, 8000, true)
+	if len(quoted) != 5 {
+		t.Fatalf("quoted blocks = %d, want 5", len(quoted))
+	}
+	if want := "\nID: 0\n├── Title: 规范.docx\n└── Content:\n纯文本片段"; quoted[0] != want {
+		t.Errorf("block 0 (no image) changed:\ngot:  %q\nwant: %q", quoted[0], want)
+	}
+	if want := "├── Image: Original figure attached (citing [ID:1] automatically attaches the original image for the user)\n"; !strings.Contains(quoted[1], want) {
+		t.Errorf("block 1 (image_id + doc_type_kwd=image) missing expected Image line:\n%q", quoted[1])
+	}
+	if want := "├── Image: Original figure attached (citing [ID:2] automatically attaches the original image for the user)\n"; !strings.Contains(quoted[2], want) {
+		t.Errorf("block 2 (img_id fallback + []interface{} image) missing expected Image line:\n%q", quoted[2])
+	}
+	if want := "├── Image: Associated image attached (citing [ID:3] automatically attaches the image for the user)\n"; !strings.Contains(quoted[3], want) {
+		t.Errorf("block 3 (image_id + text) missing expected Image line:\n%q", quoted[3])
+	}
+	if want := "├── Image: Associated image attached (citing [ID:4] automatically attaches the image for the user)\n"; !strings.Contains(quoted[4], want) {
+		t.Errorf("block 4 (img_id + empty doc_type) missing expected Image line:\n%q", quoted[4])
+	}
+
+	unquoted := svc.kbPrompt(kbinfos, 8000, false)
+	if len(unquoted) != 5 {
+		t.Fatalf("unquoted blocks = %d, want 5", len(unquoted))
+	}
+	for i, blk := range unquoted {
+		if strings.Contains(blk, "├── Image:") {
+			t.Errorf("quote=false block %d must not include Image annotation: %q", i, blk)
+		}
 	}
 }
