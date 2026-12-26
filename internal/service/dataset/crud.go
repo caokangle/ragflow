@@ -617,6 +617,29 @@ func (d *DatasetService) DeleteDatasetTx(ctx context.Context, db *gorm.DB, kb *e
 		if err := tx.Where("id = ?", kb.ID).Delete(&entity.Knowledgebase{}).Error; err != nil {
 			return fmt.Errorf("delete dataset error for %s: %w", kb.ID, err)
 		}
+		// Lock the dataset's compile scheduling row after knowledgebase is
+		// deleted (matching the global lock order knowledgebase ->
+		// knowledge_compile_docs) so any in-flight compile write holding
+		// WithDatasetLock finishes before this transaction commits and
+		// CleanupDatasetExternal sweeps the engine.
+		var compileRow entity.KnowledgeCompileDataset
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Select("dataset_id").Where("dataset_id = ?", kb.ID).
+			Take(&compileRow).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("lock knowledge compile state for dataset %s: %w", kb.ID, err)
+		}
+		if err := tx.Where("dataset_id = ?", kb.ID).Delete(&entity.KnowledgeCompileInflight{}).Error; err != nil {
+			return fmt.Errorf("delete knowledge compile inflight for dataset %s: %w", kb.ID, err)
+		}
+		if err := tx.Where("dataset_id = ?", kb.ID).Delete(&entity.KnowledgeCompileBacklog{}).Error; err != nil {
+			return fmt.Errorf("delete knowledge compile backlog for dataset %s: %w", kb.ID, err)
+		}
+		if err := tx.Where("dataset_id = ?", kb.ID).Delete(&entity.KnowledgeCompileDataset{}).Error; err != nil {
+			return fmt.Errorf("delete knowledge compile state for dataset %s: %w", kb.ID, err)
+		}
+		if err := tx.Where("dataset_id = ?", kb.ID).Delete(&entity.WikiDocumentDirty{}).Error; err != nil {
+			return fmt.Errorf("delete wiki dirty state for dataset %s: %w", kb.ID, err)
+		}
 		// The history names a dataset that no longer exists, so nothing can
 		// restore it; drop it in the same transaction.
 		if err := d.deleteDatasetVersionsTxEE(ctx, tx, kb.ID); err != nil {

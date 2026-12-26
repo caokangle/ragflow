@@ -25,12 +25,14 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ragflow/internal/common"
 	"ragflow/internal/dao"
 	"ragflow/internal/engine"
 	enginetypes "ragflow/internal/engine/types"
+	"ragflow/internal/entity"
 	kccommon "ragflow/internal/ingestion/component/knowledge_compiler/common"
 	"ragflow/internal/service/nav"
 
@@ -83,7 +85,8 @@ type Consumer struct {
 	// assembled without WithStorage has a nil db and its storage paths no-op,
 	// which decouples the consumer from Provision's call ordering and from the
 	// package-level kcDB global.
-	db *gorm.DB
+	db         *gorm.DB
+	hasKBTable atomic.Bool
 
 	// docEngine is the injected doc engine (wired by WithStorage). It is kept on
 	// the Consumer (mirroring db) so the assembly point can assert the exact
@@ -227,6 +230,15 @@ func (c *Consumer) processClaim(ctx context.Context, cr ClaimResult) {
 	if paused {
 		return
 	}
+	if alive, err := c.datasetExists(ctx, datasetID); err != nil {
+		common.Warn("knowledge_compile: failed to verify dataset before processing claim",
+			zap.String("dataset_id", datasetID), zap.Error(err))
+		return
+	} else if !alive {
+		common.Info("knowledge_compile: dataset deleted before processing claim, skipping",
+			zap.String("dataset_id", datasetID))
+		return
+	}
 	logTaskTypes := taskTypesForEntries(cr.Entries)
 	if err := c.startDatasetCompileLog(ctx, cr.TenantID, datasetID, cr.Token, cr.Entries); err != nil {
 		common.Warn("knowledge_compile: failed to create dataset ingestion log",
@@ -234,7 +246,10 @@ func (c *Consumer) processClaim(ctx context.Context, cr ClaimResult) {
 	}
 
 	// Heartbeat refreshes the claim TTL while we process; a failed touch means
-	// the lease was taken over (or reclaimed) and we must abort without acking.
+	// the lease was taken over (or the dataset was deleted) and we must cancel
+	// in-flight work immediately without acking.
+	batchCtx, cancelBatch := context.WithCancel(ctx)
+	defer cancelBatch()
 	stopHb := make(chan struct{})
 	hbFailed := make(chan struct{}, 1)
 	go func() {
@@ -263,12 +278,13 @@ func (c *Consumer) processClaim(ctx context.Context, cr ClaimResult) {
 	var batchErr error
 	go func() {
 		defer close(done)
-		batchErr = c.processBatch(ctx, cr.TenantID, datasetID, cr.Token, cr.Entries, logTaskTypes)
+		batchErr = c.processBatch(batchCtx, cr.TenantID, datasetID, cr.Token, cr.Entries, logTaskTypes)
 	}()
 
 	select {
 	case <-ctx.Done():
 		close(stopHb)
+		cancelBatch()
 		<-done
 		if err := c.finishDatasetCompileLog(context.WithoutCancel(ctx), cr.Token, logTaskTypes, common.STOPPED, "Knowledge compilation stopped during shutdown", -1); err != nil {
 			common.Warn("knowledge_compile: failed to finalize stopped dataset ingestion log",
@@ -277,7 +293,13 @@ func (c *Consumer) processClaim(ctx context.Context, cr ClaimResult) {
 		return // graceful shutdown: leave inflight for reclamation, do not ack
 	case <-hbFailed:
 		close(stopHb)
+		cancelBatch()
 		<-done
+		if alive, err := c.datasetExists(context.WithoutCancel(ctx), datasetID); err == nil && !alive {
+			common.Info("knowledge_compile: dataset deleted during batch (heartbeat lost), aborting",
+				zap.String("dataset_id", datasetID))
+			return
+		}
 		if err := c.finishDatasetCompileLog(context.WithoutCancel(ctx), cr.Token, logTaskTypes, common.STOPPED, "Knowledge compilation lease was lost and will be retried", -1); err != nil {
 			common.Warn("knowledge_compile: failed to finalize stopped dataset ingestion log",
 				zap.String("dataset_id", datasetID), zap.Error(err))
@@ -291,7 +313,11 @@ func (c *Consumer) processClaim(ctx context.Context, cr ClaimResult) {
 	// must leave the claimed batch in the backlog for reclamation/retry rather
 	// than silently dropping it (C5: never ack what we failed to merge).
 	if batchErr != nil {
-		if errors.Is(batchErr, errClaimSuperseded) {
+		if errors.Is(batchErr, errClaimSuperseded) || errors.Is(batchErr, errDatasetDeleted) {
+			if errors.Is(batchErr, errDatasetDeleted) {
+				common.Info("knowledge_compile: dataset deleted during batch, aborting without ack",
+					zap.String("dataset_id", datasetID))
+			}
 			return
 		}
 		common.Error("knowledge_compile: batch processing failed, leaving batch for retry",
@@ -309,6 +335,11 @@ func (c *Consumer) processClaim(ctx context.Context, cr ClaimResult) {
 		return
 	}
 	if _, err := c.scheduler.Ack(ctx, datasetID, cr.Token, cr.Entries); err != nil {
+		if errors.Is(err, errDatasetDeleted) || errors.Is(err, gorm.ErrRecordNotFound) {
+			common.Info("knowledge_compile: dataset deleted before ack, dropping batch",
+				zap.String("dataset_id", datasetID))
+			return
+		}
 		common.Warn("knowledge_compile: ack failed",
 			zap.String("dataset_id", datasetID), zap.Error(err))
 		if logErr := c.finishDatasetCompileLog(ctx, cr.Token, logTaskTypes, common.FAILED, "Failed to acknowledge completed knowledge compilation: "+err.Error(), -1); logErr != nil {
@@ -344,15 +375,43 @@ func (c *Consumer) reportProgress(ctx context.Context, tenant, datasetID, token 
 
 var errClaimSuperseded = errors.New("knowledge_compile: claim superseded by rewrite")
 
+func (c *Consumer) datasetExists(ctx context.Context, datasetID string) (bool, error) {
+	if c.db == nil || strings.TrimSpace(datasetID) == "" {
+		return true, nil
+	}
+	if !c.hasKBTable.Load() {
+		if !c.db.WithContext(ctx).Migrator().HasTable(&entity.Knowledgebase{}) {
+			return true, nil
+		}
+		c.hasKBTable.Store(true)
+	}
+	return knowledgebaseExists(c.db.WithContext(ctx), datasetID, false)
+}
+
 // withWriteLock runs a destructive side effect fn under the scheduler's
-// per-dataset write/rebuild lock, verifying the claim token inside the lock
-// immediately before fn. This closes the TOCTOU gap between cancellation and a
-// writer side effect: a cancelled worker cannot write after the rebuild clears
-// storage, and a rebuild cannot interleave while fn runs.
+// per-dataset write/rebuild lock, verifying both the claim token and dataset
+// existence inside the lock immediately before fn. This closes the TOCTOU gap
+// between cancellation/deletion and a writer side effect: a cancelled worker or
+// one targeting a deleted dataset cannot write to the engine after a rebuild or
+// DeleteDatasetTx clears storage.
 func (c *Consumer) withWriteLock(ctx context.Context, kb, token string, fn func() error) error {
+	ms, ok := c.scheduler.(*mysqlScheduler)
+	sqlLocked := ok && ms != nil && ms.db != nil
 	return c.scheduler.WithDatasetLock(ctx, kb, func(currentToken string) error {
 		if currentToken != token {
 			return errClaimSuperseded
+		}
+		// *mysqlScheduler.WithDatasetLock already verified knowledgebase on its
+		// own transaction; only non-SQL schedulers query c.db here so we never
+		// acquire a second connection while the lock transaction is open.
+		if !sqlLocked {
+			alive, err := c.datasetExists(ctx, kb)
+			if err != nil {
+				return err
+			}
+			if !alive {
+				return errDatasetDeleted
+			}
 		}
 		return fn()
 	})
@@ -382,6 +441,11 @@ func (c *Consumer) RebuildDataset(ctx context.Context, tenant, kb, mode string) 
 	rs, ok := c.scheduler.(rewriteScheduler)
 	if !ok {
 		return fmt.Errorf("knowledge_compile: scheduler %T does not support rewrite", c.scheduler)
+	}
+	if alive, err := c.datasetExists(ctx, kb); err != nil {
+		return fmt.Errorf("knowledge_compile: rebuild verify dataset: %w", err)
+	} else if !alive {
+		return errDatasetDeleted
 	}
 
 	// 1. pause the rewrite window. The pause is cleared by a deferred cleanup so a
@@ -589,13 +653,27 @@ func filterWikiPageCandidates(candidates []kccommon.Product) []kccommon.Product 
 // writes the dataset-level merged products for the claimed closed batch. It
 // returns an error if any reader/dedup/writer step fails so the caller can
 // leave the batch for reclamation instead of acking dropped work.
-func (c *Consumer) processBatch(ctx context.Context, tenant, kb, token string, entries []BacklogEntry, taskTypes []string) error {
+func (c *Consumer) processBatch(ctx context.Context, tenant, kb, token string, entries []BacklogEntry, taskTypes []string) (retErr error) {
 	// Every page this batch writes or retracts belongs to one regeneration, and a
 	// reader restoring the version it leaves must get all of them together: the
 	// accumulator collects them across the writer calls below and the deferred
-	// flush records a single dataset version once the batch is done.
+	// flush records a single dataset version once the batch is done. Skip the
+	// flush when the dataset was deleted so no version rows are written for a
+	// removed dataset.
 	ctx, flushArtifactVersion := withArtifactVersionBatch(ctx, kb)
-	defer flushArtifactVersion()
+	defer func() {
+		if errors.Is(retErr, errDatasetDeleted) {
+			return
+		}
+		flushArtifactVersion()
+	}()
+	if alive, err := c.datasetExists(ctx, kb); err != nil {
+		return err
+	} else if !alive {
+		common.Info("knowledge_compile: dataset deleted before batch start, aborting",
+			zap.String("dataset_id", kb))
+		return errDatasetDeleted
+	}
 	if len(taskTypes) == 0 {
 		taskTypes = taskTypesForEntries(entries)
 	}
@@ -790,7 +868,13 @@ func (c *Consumer) processBatch(ctx context.Context, tenant, kb, token string, e
 		}
 	}
 	if len(completed) == 0 && len(wikiDiff.affectedKeys) == 0 {
-		if err := c.commitWikiContributions(ctx, tenant, kb, wikiDiff.currentByDoc, retractedDocIDs); err != nil {
+		if err := c.withWriteLock(ctx, kb, token, func() error {
+			return c.commitWikiContributions(ctx, tenant, kb, wikiDiff.currentByDoc, retractedDocIDs)
+		}); err != nil {
+			if errors.Is(err, errClaimSuperseded) || errors.Is(err, errDatasetDeleted) {
+				common.Info("knowledge_compile: batch stale or dataset deleted before wiki contribution commit, aborting",
+					zap.String("dataset_id", kb))
+			}
 			return err
 		}
 		c.mu.Lock()
@@ -1197,13 +1281,19 @@ func (c *Consumer) processBatch(ctx context.Context, tenant, kb, token string, e
 	if err := c.withWriteLock(ctx, kb, token, func() error {
 		return c.writer.ProjectWikiGraph(ctx, tenant, kb)
 	}); err != nil {
-		if errors.Is(err, errClaimSuperseded) {
-			common.Info("knowledge_compile: batch stale before graph projection, aborting (rewrite barrier)",
+		if errors.Is(err, errClaimSuperseded) || errors.Is(err, errDatasetDeleted) {
+			common.Info("knowledge_compile: batch stale or dataset deleted before graph projection, aborting",
 				zap.String("dataset_id", kb))
 		}
 		return err
 	}
-	if err := c.commitWikiContributions(ctx, tenant, kb, wikiDiff.currentByDoc, retractedDocIDs); err != nil {
+	if err := c.withWriteLock(ctx, kb, token, func() error {
+		return c.commitWikiContributions(ctx, tenant, kb, wikiDiff.currentByDoc, retractedDocIDs)
+	}); err != nil {
+		if errors.Is(err, errClaimSuperseded) || errors.Is(err, errDatasetDeleted) {
+			common.Info("knowledge_compile: batch stale or dataset deleted before wiki contribution commit, aborting",
+				zap.String("dataset_id", kb))
+		}
 		return err
 	}
 

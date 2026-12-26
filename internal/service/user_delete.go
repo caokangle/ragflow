@@ -623,6 +623,12 @@ func (data *userDeletionData) deleteDatabaseRows(ctx context.Context, tx *gorm.D
 	if err := removeIDs("connectors", &entity.Connector{}, "id", connectorIDs); err != nil {
 		return err
 	}
+	if err := removeIDs("knowledge compile inflight records", &entity.KnowledgeCompileInflight{}, "dataset_id", data.datasetIDs); err != nil {
+		return err
+	}
+	if err := removeIDs("knowledge compile backlog records", &entity.KnowledgeCompileBacklog{}, "dataset_id", data.datasetIDs); err != nil {
+		return err
+	}
 	if err := removeIDs("knowledge compile records", &entity.KnowledgeCompileDataset{}, "dataset_id", data.datasetIDs); err != nil {
 		return err
 	}
@@ -675,6 +681,18 @@ func (data *userDeletionData) deleteDatabaseRows(ctx context.Context, tx *gorm.D
 		return err
 	}
 	if owner != "" {
+		var orphanCompileDatasetIDs []string
+		if err := tx.WithContext(ctx).Model(&entity.KnowledgeCompileDataset{}).
+			Where("tenant_id = ?", owner).
+			Pluck("dataset_id", &orphanCompileDatasetIDs).Error; err != nil {
+			return fmt.Errorf("load tenant knowledge compile datasets: %w", err)
+		}
+		if err := removeIDs("knowledge compile inflight records", &entity.KnowledgeCompileInflight{}, "dataset_id", orphanCompileDatasetIDs); err != nil {
+			return err
+		}
+		if err := removeIDs("knowledge compile backlog records", &entity.KnowledgeCompileBacklog{}, "dataset_id", orphanCompileDatasetIDs); err != nil {
+			return err
+		}
 		for _, item := range []struct {
 			label string
 			model interface{}

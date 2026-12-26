@@ -644,6 +644,50 @@ func (s *DocumentService) deleteDocRecordWithCounters(ctx context.Context, doc *
 				return fmt.Errorf("delete the file mappings of document %s: %w", doc.ID, delErr)
 			}
 		}
+
+		// Clear per-document debounced wiki refresh state so the background
+		// worker never recompiles a deleted document.
+		if err := tx.Where("document_id = ?", doc.ID).Delete(&entity.WikiDocumentDirty{}).Error; err != nil {
+			return fmt.Errorf("delete wiki dirty state for document %s: %w", doc.ID, err)
+		}
+
+		// Lock the dataset's compile scheduling row (following the global
+		// document -> knowledgebase -> knowledge_compile_docs lock order) and
+		// drop stale non-delete backlog events for this document while keeping
+		// doc_deleted events so the consumer can still retract this document
+		// from dataset-level merged products.
+		var compileRow entity.KnowledgeCompileDataset
+		compileRowErr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("dataset_id = ?", kbID).
+			Take(&compileRow).Error
+		if compileRowErr != nil && !errors.Is(compileRowErr, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("lock knowledge compile state for dataset %s: %w", kbID, compileRowErr)
+		}
+		if err := tx.Where("dataset_id = ? AND doc_id = ? AND event_type <> ?",
+			kbID, doc.ID, string(knowledge_compile.EventTypeDeleted)).
+			Delete(&entity.KnowledgeCompileBacklog{}).Error; err != nil {
+			return fmt.Errorf("delete knowledge compile backlog for document %s: %w", doc.ID, err)
+		}
+		if compileRowErr == nil && compileRow.ClaimOwner == "" && compileRow.State == entity.DatasetStatePending {
+			var backlogCount, inflightCount int64
+			if err := tx.Model(&entity.KnowledgeCompileBacklog{}).Where("dataset_id = ?", kbID).Count(&backlogCount).Error; err != nil {
+				return fmt.Errorf("count knowledge compile backlog for dataset %s: %w", kbID, err)
+			}
+			if err := tx.Model(&entity.KnowledgeCompileInflight{}).Where("dataset_id = ?", kbID).Count(&inflightCount).Error; err != nil {
+				return fmt.Errorf("count knowledge compile inflight for dataset %s: %w", kbID, err)
+			}
+			if backlogCount == 0 && inflightCount == 0 {
+				nextState := entity.DatasetStateIdle
+				if compileRow.LastCompletedAt != nil {
+					nextState = entity.DatasetStateCompleted
+				}
+				if err := tx.Model(&entity.KnowledgeCompileDataset{}).
+					Where("dataset_id = ?", kbID).
+					Update("state", nextState).Error; err != nil {
+					return fmt.Errorf("update knowledge compile state for dataset %s: %w", kbID, err)
+				}
+			}
+		}
 		return nil
 	})
 	if err != nil {

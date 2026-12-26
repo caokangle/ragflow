@@ -117,7 +117,8 @@ func setupUserDeletionDB(t *testing.T) *gorm.DB {
 		&entity.SkillSearchConfig{},
 		&entity.CompilationTemplate{}, &entity.CompilationTemplateGroup{},
 		&entity.Connector{}, &entity.Connector2Kb{}, &entity.SyncLogs{},
-		&entity.KnowledgeCompileDataset{}, &entity.WikiDocumentDirty{}, &entity.PipelineOperationLog{},
+		&entity.KnowledgeCompileDataset{}, &entity.KnowledgeCompileBacklog{}, &entity.KnowledgeCompileInflight{},
+		&entity.WikiDocumentDirty{}, &entity.PipelineOperationLog{},
 		&entity.IngestionTask{}, &entity.IngestionTaskLog{},
 		&entity.TenantModelProvider{}, &entity.TenantModelInstance{}, &entity.TenantModel{},
 		&entity.TenantLangfuse{}, &entity.APIToken{}, &entity.InvitationCode{},
@@ -400,5 +401,74 @@ func TestDeleteExternalDataCommentMatchesPostCommitOrder(t *testing.T) {
 	}
 	if !strings.Contains(text, "The user row is already committed before external cleanup") {
 		t.Fatal("comment must state that the DB row is committed before external cleanup")
+	}
+}
+
+func TestDeleteUserRemovesKnowledgeCompileQueuesAndOrphans(t *testing.T) {
+	db := setupUserDeletionDB(t)
+	if err := db.Exec("INSERT INTO user (id, email, nickname, is_active, is_authenticated, is_anonymous) VALUES (?, ?, ?, ?, ?, ?)", "user-1", "user@example.com", "User", "0", "1", "0").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO tenant (id, parser_ids) VALUES (?, ?)", "user-1", "general").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO user_tenant (id, user_id, tenant_id, role, invited_by) VALUES (?, ?, ?, ?, ?)", "owner", "user-1", "user-1", "owner", "user-1").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO knowledgebase (id, tenant_id, name, embd_id, permission, created_by, parser_id) VALUES (?, ?, ?, ?, ?, ?, ?)", "own-kb", "user-1", "Own", "embd", "me", "user-1", "general").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("INSERT INTO knowledgebase (id, tenant_id, name, embd_id, permission, created_by, parser_id) VALUES (?, ?, ?, ?, ?, ?, ?)", "other-kb", "other-tenant", "Other", "embd", "me", "user-2", "general").Error; err != nil {
+		t.Fatal(err)
+	}
+	// Seed live owned dataset, an orphan dataset row under the owned tenant,
+	// and an unrelated tenant's dataset across all knowledge_compile tables.
+	for _, item := range []struct {
+		kbID, tenantID, docID string
+	}{
+		{"own-kb", "user-1", "own-doc"},
+		{"orphan-kb", "user-1", "orphan-doc"},
+		{"other-kb", "other-tenant", "other-doc"},
+	} {
+		if err := db.Create(&entity.KnowledgeCompileDataset{
+			DatasetID: item.kbID,
+			TenantID:  item.tenantID,
+			State:     entity.DatasetStateRunning,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&entity.KnowledgeCompileBacklog{
+			KnowledgeCompileEntry: entity.KnowledgeCompileEntry{
+				DatasetID: item.kbID, DocID: item.docID, QueuePosition: 1, EventType: "doc_completed",
+			},
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&entity.KnowledgeCompileInflight{
+			KnowledgeCompileEntry: entity.KnowledgeCompileEntry{
+				DatasetID: item.kbID, DocID: item.docID, QueuePosition: 1, EventType: "doc_completed",
+			},
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	svc := UserDeletionService{engine: &deletionEngine{}, storage: &deletionStorage{}}
+	if _, _, err := svc.DeleteTx(t.Context(), dao.DB, &entity.User{ID: "user-1", Email: "user@example.com"}); err != nil {
+		t.Fatalf("DeleteTx: %v", err)
+	}
+
+	for _, table := range []interface{}{
+		&entity.KnowledgeCompileDataset{},
+		&entity.KnowledgeCompileBacklog{},
+		&entity.KnowledgeCompileInflight{},
+	} {
+		var ids []string
+		if err := db.Model(table).Pluck("dataset_id", &ids).Error; err != nil {
+			t.Fatal(err)
+		}
+		if len(ids) != 1 || ids[0] != "other-kb" {
+			t.Fatalf("%T remaining dataset_ids = %v, want [other-kb]", table, ids)
+		}
 	}
 }
