@@ -143,12 +143,12 @@ func TestWithWriteLockRejectsSupersededClaim(t *testing.T) {
 		t.Fatalf("cancel inflight: %v", err)
 	}
 	writes := 0
-	err = c.withWriteLock(t.Context(), "kb1", claim.Token, func() error {
+	err = c.runGuardedWrite(t.Context(), "t1", "kb1", claim.Token, func() error {
 		writes++
 		return nil
 	})
 	if !errors.Is(err, errClaimSuperseded) {
-		t.Fatalf("withWriteLock error = %v, want errClaimSuperseded", err)
+		t.Fatalf("runGuardedWrite error = %v, want errClaimSuperseded", err)
 	}
 	if writes != 0 {
 		t.Fatalf("superseded claim executed a write callback")

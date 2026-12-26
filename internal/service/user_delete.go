@@ -19,6 +19,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"ragflow/internal/common"
@@ -29,6 +30,7 @@ import (
 
 	"go.uber.org/zap"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // DeleteUserResult result of delete user operation
@@ -623,27 +625,15 @@ func (data *userDeletionData) deleteDatabaseRows(ctx context.Context, tx *gorm.D
 	if err := removeIDs("connectors", &entity.Connector{}, "id", connectorIDs); err != nil {
 		return err
 	}
-	if err := removeIDs("knowledge compile inflight records", &entity.KnowledgeCompileInflight{}, "dataset_id", data.datasetIDs); err != nil {
-		return err
-	}
-	if err := removeIDs("knowledge compile backlog records", &entity.KnowledgeCompileBacklog{}, "dataset_id", data.datasetIDs); err != nil {
-		return err
-	}
-	if err := removeIDs("knowledge compile records", &entity.KnowledgeCompileDataset{}, "dataset_id", data.datasetIDs); err != nil {
-		return err
-	}
-	if err := removeIDs("wiki document records", &entity.WikiDocumentDirty{}, "document_id", data.documentIDs); err != nil {
-		return err
-	}
-	if err := removeIDs("wiki document records", &entity.WikiDocumentDirty{}, "dataset_id", data.datasetIDs); err != nil {
-		return err
-	}
 	if err := removeIDs("pipeline logs", &entity.PipelineOperationLog{}, "document_id", data.documentIDs); err != nil {
 		return err
 	}
 	if err := removeIDs("pipeline logs", &entity.PipelineOperationLog{}, "kb_id", data.datasetIDs); err != nil {
 		return err
 	}
+	// Follow the global lock order knowledgebase -> knowledge_compile_docs ->
+	// inflight/backlog/wiki_document_dirty so concurrent scheduler Publish/Claim/Ack
+	// and DeleteDatasetTx transactions cannot form a deadlock cycle.
 	if err := removeIDs("datasets", &entity.Knowledgebase{}, "id", data.datasetIDs); err != nil {
 		return err
 	}
@@ -662,7 +652,13 @@ func (data *userDeletionData) deleteDatabaseRows(ctx context.Context, tx *gorm.D
 		count.tokens += document.TokenNum
 		counts[document.KbID] = count
 	}
-	for kbID, count := range counts {
+	counterKBIDs := make([]string, 0, len(counts))
+	for kbID := range counts {
+		counterKBIDs = append(counterKBIDs, kbID)
+	}
+	slices.Sort(counterKBIDs)
+	for _, kbID := range counterKBIDs {
+		count := counts[kbID]
 		if err := tx.Model(&entity.Knowledgebase{}).Where("id = ?", kbID).Updates(map[string]interface{}{
 			"doc_num":   gorm.Expr("CASE WHEN doc_num >= ? THEN doc_num - ? ELSE 0 END", count.documents, count.documents),
 			"chunk_num": gorm.Expr("CASE WHEN chunk_num >= ? THEN chunk_num - ? ELSE 0 END", count.chunks, count.chunks),
@@ -670,6 +666,21 @@ func (data *userDeletionData) deleteDatabaseRows(ctx context.Context, tx *gorm.D
 		}).Error; err != nil {
 			return fmt.Errorf("update dataset counters: %w", err)
 		}
+	}
+	if err := removeIDs("knowledge compile records", &entity.KnowledgeCompileDataset{}, "dataset_id", data.datasetIDs); err != nil {
+		return err
+	}
+	if err := removeIDs("knowledge compile inflight records", &entity.KnowledgeCompileInflight{}, "dataset_id", data.datasetIDs); err != nil {
+		return err
+	}
+	if err := removeIDs("knowledge compile backlog records", &entity.KnowledgeCompileBacklog{}, "dataset_id", data.datasetIDs); err != nil {
+		return err
+	}
+	if err := removeIDs("wiki document records", &entity.WikiDocumentDirty{}, "document_id", data.documentIDs); err != nil {
+		return err
+	}
+	if err := removeIDs("wiki document records", &entity.WikiDocumentDirty{}, "dataset_id", data.datasetIDs); err != nil {
+		return err
 	}
 	if err := removeIDs("models", &entity.TenantModel{}, "id", modelIDs); err != nil {
 		return err
@@ -681,16 +692,26 @@ func (data *userDeletionData) deleteDatabaseRows(ctx context.Context, tx *gorm.D
 		return err
 	}
 	if owner != "" {
+		// Clean up orphaned compile rows in the same lock order as live datasets:
+		// lock and delete knowledge_compile_docs before inflight/backlog/wiki_document_dirty.
 		var orphanCompileDatasetIDs []string
 		if err := tx.WithContext(ctx).Model(&entity.KnowledgeCompileDataset{}).
+			Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("tenant_id = ?", owner).
+			Order("dataset_id").
 			Pluck("dataset_id", &orphanCompileDatasetIDs).Error; err != nil {
 			return fmt.Errorf("load tenant knowledge compile datasets: %w", err)
+		}
+		if _, err := remove("knowledge compile records", &entity.KnowledgeCompileDataset{}, "tenant_id = ?", owner); err != nil {
+			return err
 		}
 		if err := removeIDs("knowledge compile inflight records", &entity.KnowledgeCompileInflight{}, "dataset_id", orphanCompileDatasetIDs); err != nil {
 			return err
 		}
 		if err := removeIDs("knowledge compile backlog records", &entity.KnowledgeCompileBacklog{}, "dataset_id", orphanCompileDatasetIDs); err != nil {
+			return err
+		}
+		if _, err := remove("wiki document records", &entity.WikiDocumentDirty{}, "tenant_id = ?", owner); err != nil {
 			return err
 		}
 		for _, item := range []struct {
@@ -705,8 +726,6 @@ func (data *userDeletionData) deleteDatabaseRows(ctx context.Context, tx *gorm.D
 			{"compilation templates", &entity.CompilationTemplate{}},
 			{"compilation template groups", &entity.CompilationTemplateGroup{}},
 			{"pipeline logs", &entity.PipelineOperationLog{}},
-			{"knowledge compile records", &entity.KnowledgeCompileDataset{}},
-			{"wiki document records", &entity.WikiDocumentDirty{}},
 			{"API tokens", &entity.APIToken{}},
 		} {
 			if _, err := remove(item.label, item.model, "tenant_id = ?", owner); err != nil {

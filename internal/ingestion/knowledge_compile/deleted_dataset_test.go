@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,6 +48,7 @@ func newDeletedDatasetTestDB(t *testing.T) (*gorm.DB, *mysqlScheduler) {
 	t.Cleanup(func() { _ = pool.Close() })
 	if err := db.AutoMigrate(
 		&entity.Knowledgebase{},
+		&entity.Document{},
 		&entity.KnowledgeCompileDataset{},
 		&entity.KnowledgeCompileBacklog{},
 		&entity.KnowledgeCompileInflight{},
@@ -65,6 +68,16 @@ func seedTestKnowledgebase(t *testing.T, db *gorm.DB, kbID, tenantID string) {
 		kbID, tenantID, "KB "+kbID, "embd", "me", tenantID, "general",
 	).Error; err != nil {
 		t.Fatalf("seed knowledgebase %s: %v", kbID, err)
+	}
+}
+
+func seedTestDocument(t *testing.T, db *gorm.DB, kbID, tenantID, docID string) {
+	t.Helper()
+	if err := db.Exec(
+		"INSERT INTO document (id, kb_id, name, parser_id, parser_config, type, created_by, suffix, location) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		docID, kbID, "Doc "+docID, "general", "{}", "pdf", tenantID, "pdf", "",
+	).Error; err != nil {
+		t.Fatalf("seed document %s/%s: %v", kbID, docID, err)
 	}
 }
 
@@ -203,23 +216,24 @@ func TestSQLSchedulerWithDatasetLockAbortsWithoutGhostRowWhenDatasetDeleted(t *t
 		assertCompileTablesZero(t, db, "kb-orphan")
 	})
 
-	t.Run("scheduling row deleted in table without knowledgebase creates no ghost row", func(t *testing.T) {
+	t.Run("scheduling row deleted on live dataset creates no ghost row", func(t *testing.T) {
 		s := newSQLTestScheduler(t)
+		seedSQLSchedulerKBAndDocs(t, s.db, "tenant-1", "kb-1")
 		c := &Consumer{scheduler: s}
 		called := false
-		err := c.withWriteLock(t.Context(), "kb-1", "tok-live", func() error {
+		err := c.runGuardedWrite(t.Context(), "tenant-1", "kb-1", "tok-live", func() error {
 			called = true
 			return nil
 		})
 		if !errors.Is(err, errClaimSuperseded) {
-			t.Fatalf("withWriteLock err = %v, want errClaimSuperseded", err)
+			t.Fatalf("runGuardedWrite err = %v, want errClaimSuperseded", err)
 		}
 		if called {
-			t.Fatal("withWriteLock executed callback after scheduling row disappeared")
+			t.Fatal("runGuardedWrite executed callback after scheduling row disappeared")
 		}
 		var count int64
 		if err := s.db.Model(&entity.KnowledgeCompileDataset{}).Where("dataset_id = ?", "kb-1").Count(&count).Error; err != nil || count != 0 {
-			t.Fatalf("withWriteLock recreated ghost knowledge_compile_docs row: count=%d err=%v", count, err)
+			t.Fatalf("runGuardedWrite recreated ghost knowledge_compile_docs row: count=%d err=%v", count, err)
 		}
 	})
 }
@@ -340,6 +354,7 @@ func (w *hookWriter) DeleteMergedWikiPages(context.Context, string, string, []st
 func TestConsumerProcessClaimAbortsWithoutGhostWritesWhenDatasetDeletedMidMerge(t *testing.T) {
 	db, s := newDeletedDatasetTestDB(t)
 	seedTestKnowledgebase(t, db, "kb-race", "tenant-1")
+	seedTestDocument(t, db, "kb-race", "tenant-1", "doc-1")
 
 	if err := s.Publish(t.Context(), "tenant-1", "kb-race", "doc-1", string(EventTypeCompleted),
 		[]string{"structure", "wiki"}, []string{kccommon.TaskTypeGraph, kccommon.TaskTypeWiki}); err != nil {
@@ -425,6 +440,7 @@ func (a *afterLockClaimer) WithDatasetLock(ctx context.Context, datasetID string
 func TestConsumerCommitWikiContributionsGuardedByWriteLock(t *testing.T) {
 	db, s := newDeletedDatasetTestDB(t)
 	seedTestKnowledgebase(t, db, "kb-contrib-race", "tenant-1")
+	seedTestDocument(t, db, "kb-contrib-race", "tenant-1", "doc-1")
 
 	if err := s.Publish(t.Context(), "tenant-1", "kb-contrib-race", "doc-1", string(EventTypeCompleted),
 		[]string{"wiki"}, []string{kccommon.TaskTypeWiki}); err != nil {
@@ -480,6 +496,7 @@ func TestConsumerCommitWikiContributionsGuardedByWriteLock(t *testing.T) {
 func TestConsumerHeartbeatCancelsInflightBatchWhenDatasetDeleted(t *testing.T) {
 	db, s := newDeletedDatasetTestDB(t)
 	seedTestKnowledgebase(t, db, "kb-hb", "tenant-1")
+	seedTestDocument(t, db, "kb-hb", "tenant-1", "doc-1")
 	if err := s.Publish(t.Context(), "tenant-1", "kb-hb", "doc-1", string(EventTypeCompleted),
 		[]string{"structure"}, []string{kccommon.TaskTypeGraph}); err != nil {
 		t.Fatalf("Publish: %v", err)
@@ -551,6 +568,7 @@ func (r *blockingReader) SearchSimilar(context.Context, string, string, kccommon
 func TestSQLSchedulerAckRejectsDeletedDatasetAndCleansOrphan(t *testing.T) {
 	db, s := newDeletedDatasetTestDB(t)
 	seedTestKnowledgebase(t, db, "kb-ack", "tenant-1")
+	seedTestDocument(t, db, "kb-ack", "tenant-1", "doc-1")
 	if err := s.Publish(t.Context(), "tenant-1", "kb-ack", "doc-1", string(EventTypeCompleted), nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -595,4 +613,546 @@ func TestWikiDirtySkipsAndCleansDeletedDataset(t *testing.T) {
 		t.Fatalf("claimWikiDirty on deleted dataset: ok=%v err=%v, want false/nil", ok, err)
 	}
 	assertCompileTablesZero(t, db, "kb-deleted")
+}
+
+// TestSQLSchedulerPublishFiltersNonDeleteEventsForDeletedOrForeignDocument pins
+// that Publish silently drops late non-delete events (doc_completed/doc_enabled/
+// doc_disabled) when the document no longer exists in the target dataset, while
+// still allowing doc_deleted events for already-deleted documents.
+func TestSQLSchedulerPublishFiltersNonDeleteEventsForDeletedOrForeignDocument(t *testing.T) {
+	db, s := newDeletedDatasetTestDB(t)
+	seedTestKnowledgebase(t, db, "kb-1", "tenant-1")
+	seedTestKnowledgebase(t, db, "kb-2", "tenant-1")
+	seedTestDocument(t, db, "kb-1", "tenant-1", "doc-live")
+	seedTestDocument(t, db, "kb-2", "tenant-1", "doc-other")
+
+	for _, eventType := range []EventType{EventTypeCompleted, EventTypeEnabled, EventTypeDisabled} {
+		if err := s.Publish(t.Context(), "tenant-1", "kb-1", "doc-deleted", string(eventType), []string{"structure"}, []string{"Graph"}); err != nil {
+			t.Fatalf("Publish %s for deleted doc returned error: %v", eventType, err)
+		}
+	}
+	// Document belonging to a different dataset must also be dropped.
+	if err := s.Publish(t.Context(), "tenant-1", "kb-1", "doc-other", string(EventTypeCompleted), []string{"structure"}, []string{"Graph"}); err != nil {
+		t.Fatalf("Publish doc_completed for foreign doc returned error: %v", err)
+	}
+	assertCompileTablesZero(t, db, "kb-1")
+
+	// doc_deleted for an already-deleted document must still enqueue so the
+	// consumer can retract dataset-level products via StripMergedSources.
+	if err := s.Publish(t.Context(), "tenant-1", "kb-1", "doc-deleted", string(EventTypeDeleted), []string{"structure"}, []string{"Graph"}); err != nil {
+		t.Fatalf("Publish doc_deleted failed: %v", err)
+	}
+	// A late doc_completed arriving after doc_deleted must be ignored so it
+	// cannot overwrite doc_deleted when reconciled in the same batch.
+	if err := s.Publish(t.Context(), "tenant-1", "kb-1", "doc-deleted", string(EventTypeCompleted), []string{"structure"}, []string{"Graph"}); err != nil {
+		t.Fatalf("late Publish doc_completed returned error: %v", err)
+	}
+	// Live document in the same dataset still publishes normally.
+	if err := s.Publish(t.Context(), "tenant-1", "kb-1", "doc-live", string(EventTypeCompleted), []string{"structure"}, []string{"Graph"}); err != nil {
+		t.Fatalf("Publish doc_completed for live doc failed: %v", err)
+	}
+
+	cr, ok, err := s.Claim(t.Context(), "kb-1")
+	if err != nil || !ok {
+		t.Fatalf("Claim: ok=%v err=%v", ok, err)
+	}
+	if len(cr.Entries) != 2 {
+		t.Fatalf("claimed entries = %+v, want [doc-deleted/doc_deleted, doc-live/doc_completed]", cr.Entries)
+	}
+	if cr.Entries[0].DocID != "doc-deleted" || cr.Entries[0].EventType != string(EventTypeDeleted) {
+		t.Fatalf("first entry = %+v, want doc-deleted/doc_deleted", cr.Entries[0])
+	}
+	if cr.Entries[1].DocID != "doc-live" || cr.Entries[1].EventType != string(EventTypeCompleted) {
+		t.Fatalf("second entry = %+v, want doc-live/doc_completed", cr.Entries[1])
+	}
+}
+
+// TestKnowledgeCompileHotPathsEmitNoHasTableQueries verifies that production
+// scheduler, consumer, and wiki_dirty hot paths never issue GORM Migrator().HasTable
+// reflection queries (sqlite_master / sqlite_schema / information_schema / SHOW TABLES).
+func TestKnowledgeCompileHotPathsEmitNoHasTableQueries(t *testing.T) {
+	db, s := newDeletedDatasetTestDB(t)
+	prevDB := dao.DB
+	dao.DB = db
+	t.Cleanup(func() { dao.DB = prevDB })
+
+	seedTestKnowledgebase(t, db, "kb-1", "tenant-1")
+	seedTestDocument(t, db, "kb-1", "tenant-1", "doc-1")
+
+	var schemaQueries []string
+	recordSchemaSQL := func(tx *gorm.DB) {
+		sqlStr := strings.ToLower(tx.Statement.SQL.String())
+		if strings.Contains(sqlStr, "sqlite_master") ||
+			strings.Contains(sqlStr, "sqlite_schema") ||
+			strings.Contains(sqlStr, "information_schema") ||
+			strings.Contains(sqlStr, "show tables") {
+			schemaQueries = append(schemaQueries, tx.Statement.SQL.String())
+		}
+	}
+	if err := db.Callback().Query().After("gorm:query").Register("detect_has_table_query", recordSchemaSQL); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Callback().Raw().After("gorm:raw").Register("detect_has_table_raw", recordSchemaSQL); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = db.Callback().Query().Remove("detect_has_table_query")
+		_ = db.Callback().Raw().Remove("detect_has_table_raw")
+	})
+
+	if err := s.Publish(t.Context(), "tenant-1", "kb-1", "doc-1", string(EventTypeCompleted), []string{"structure"}, []string{"Graph"}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	cr, ok, err := s.TryClaim(t.Context())
+	if err != nil || !ok {
+		t.Fatalf("TryClaim: ok=%v err=%v", ok, err)
+	}
+	if alive, err := s.TouchClaim(t.Context(), "kb-1", cr.Token, time.Minute); err != nil || !alive {
+		t.Fatalf("TouchClaim: alive=%v err=%v", alive, err)
+	}
+	if err := s.WithDatasetLock(t.Context(), "kb-1", func(string) error { return nil }); err != nil {
+		t.Fatalf("WithDatasetLock: %v", err)
+	}
+	consumer := &Consumer{scheduler: s, db: db}
+	if alive, err := consumer.datasetExists(t.Context(), "kb-1"); err != nil || !alive {
+		t.Fatalf("datasetExists: alive=%v err=%v", alive, err)
+	}
+	if _, err := s.Ack(t.Context(), "kb-1", cr.Token, cr.Entries); err != nil {
+		t.Fatalf("Ack: %v", err)
+	}
+	if err := MarkWikiDocumentDirtyNow(t.Context(), "tenant-1", "kb-1", "doc-1", []string{"c1"}, 1); err != nil {
+		t.Fatalf("MarkWikiDocumentDirtyNow: %v", err)
+	}
+	if _, ok, err := claimWikiDirty(t.Context(), db, "worker-1"); err != nil || !ok {
+		t.Fatalf("claimWikiDirty: ok=%v err=%v", ok, err)
+	}
+	if len(schemaQueries) != 0 {
+		t.Fatalf("hot paths emitted HasTable reflection SQL: %v", schemaQueries)
+	}
+}
+
+type lockStateObserverClaimer struct {
+	Claimer
+	inLock atomic.Bool
+}
+
+func (o *lockStateObserverClaimer) WithDatasetLock(ctx context.Context, datasetID string, fn func(claimToken string) error) error {
+	return o.Claimer.WithDatasetLock(ctx, datasetID, func(claimToken string) error {
+		o.inLock.Store(true)
+		defer o.inLock.Store(false)
+		return fn(claimToken)
+	})
+}
+
+type lockAssertingWriter struct {
+	fakeWriter
+	t        *testing.T
+	inLock   *atomic.Bool
+	calls    int
+	onWrite  func()
+	onCommit func()
+}
+
+func (w *lockAssertingWriter) assertUnlocked(op string) {
+	w.calls++
+	if w.inLock.Load() {
+		w.t.Errorf("%s executed while DB dataset lock was held", op)
+	}
+}
+
+func (w *lockAssertingWriter) DeleteDocLevelForDocs(ctx context.Context, tenant, kb string, docs []string) error {
+	w.assertUnlocked("DeleteDocLevelForDocs")
+	return w.fakeWriter.DeleteDocLevelForDocs(ctx, tenant, kb, docs)
+}
+func (w *lockAssertingWriter) StripMergedSources(ctx context.Context, tenant, kb string, docs []string) error {
+	w.assertUnlocked("StripMergedSources")
+	return w.fakeWriter.StripMergedSources(ctx, tenant, kb, docs)
+}
+func (w *lockAssertingWriter) DeleteStructureForDocs(ctx context.Context, tenant, kb string, docs []string) error {
+	w.assertUnlocked("DeleteStructureForDocs")
+	return w.fakeWriter.DeleteStructureForDocs(ctx, tenant, kb, docs)
+}
+func (w *lockAssertingWriter) WriteMergedStructure(ctx context.Context, tenant, kb string, buckets []StructureBucket) error {
+	w.assertUnlocked("WriteMergedStructure")
+	return w.fakeWriter.WriteMergedStructure(ctx, tenant, kb, buckets)
+}
+func (w *lockAssertingWriter) WriteMerged(ctx context.Context, tenant, kb string, products []kccommon.Product) error {
+	w.assertUnlocked("WriteMerged")
+	if w.onWrite != nil {
+		w.onWrite()
+	}
+	return w.fakeWriter.WriteMerged(ctx, tenant, kb, products)
+}
+func (w *lockAssertingWriter) ProjectWikiGraph(ctx context.Context, tenant, kb string) error {
+	w.assertUnlocked("ProjectWikiGraph")
+	return w.fakeWriter.ProjectWikiGraph(ctx, tenant, kb)
+}
+func (w *lockAssertingWriter) DeleteMergedWikiPages(context.Context, string, string, []string) error {
+	w.assertUnlocked("DeleteMergedWikiPages")
+	return nil
+}
+
+type purgeTrackingEngine struct {
+	fakeEngine
+	mu       sync.Mutex
+	rows     []map[string]interface{}
+	delCalls []struct {
+		cond      map[string]interface{}
+		indexName string
+		datasetID string
+	}
+}
+
+func (e *purgeTrackingEngine) InsertChunks(_ context.Context, chunks []map[string]interface{}, indexName, datasetID, _ string) ([]string, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, ch := range chunks {
+		cp := make(map[string]interface{}, len(ch)+1)
+		for k, v := range ch {
+			cp[k] = v
+		}
+		cp["_index"] = indexName
+		if _, ok := cp["kb_id"]; !ok {
+			cp["kb_id"] = datasetID
+		}
+		e.rows = append(e.rows, cp)
+	}
+	return nil, nil
+}
+
+func (e *purgeTrackingEngine) DeleteChunks(_ context.Context, condition map[string]interface{}, indexName, datasetID string) (int64, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.delCalls = append(e.delCalls, struct {
+		cond      map[string]interface{}
+		indexName string
+		datasetID string
+	}{cond: condition, indexName: indexName, datasetID: datasetID})
+	kept := e.rows[:0]
+	var removed int64
+	for _, row := range e.rows {
+		if row["_index"] == indexName && row["kb_id"] == datasetID {
+			if wantKB, ok := condition["kb_id"].(string); ok && len(condition) == 1 && wantKB == datasetID {
+				removed++
+				continue
+			}
+		}
+		kept = append(kept, row)
+	}
+	e.rows = kept
+	return removed, nil
+}
+
+func (e *purgeTrackingEngine) countForKB(kbID string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	n := 0
+	for _, row := range e.rows {
+		if row["kb_id"] == kbID {
+			n++
+		}
+	}
+	return n
+}
+
+// TestConsumerGuardedWritesReleaseDBLockBeforeEngineIO pins that no remote ES
+// writer or wiki contribution commit executes while the DB WithDatasetLock
+// transaction/row lock is held.
+func TestConsumerGuardedWritesReleaseDBLockBeforeEngineIO(t *testing.T) {
+	db, s := newDeletedDatasetTestDB(t)
+	seedTestKnowledgebase(t, db, "kb-unlocked", "tenant-1")
+	seedTestDocument(t, db, "kb-unlocked", "tenant-1", "doc-1")
+
+	if err := s.Publish(t.Context(), "tenant-1", "kb-unlocked", "doc-1", string(EventTypeCompleted),
+		[]string{"structure", "wiki"}, []string{kccommon.TaskTypeGraph, kccommon.TaskTypeWiki}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Publish(t.Context(), "tenant-1", "kb-unlocked", "doc-gone", string(EventTypeDeleted),
+		[]string{"structure"}, []string{kccommon.TaskTypeGraph}); err != nil {
+		t.Fatal(err)
+	}
+	cr, ok, err := s.Claim(t.Context(), "kb-unlocked")
+	if err != nil || !ok {
+		t.Fatalf("Claim: ok=%v err=%v", ok, err)
+	}
+
+	previousNav := nav.GetNavService()
+	nav.SetNavService(&recordingNavService{})
+	t.Cleanup(func() { nav.SetNavService(previousNav) })
+
+	observer := &lockStateObserverClaimer{Claimer: s}
+	writer := &lockAssertingWriter{t: t, inLock: &observer.inLock}
+	contrib := &recordingContributionStore{
+		onBeforePut: func() {
+			if observer.inLock.Load() {
+				t.Errorf("commitWikiContributions Put executed while DB dataset lock was held")
+			}
+		},
+	}
+	reader := &hookReader{
+		products: []kccommon.Product{
+			{
+				ID:       "p-struct",
+				TenantID: "tenant-1",
+				DocID:    "doc-1",
+				Variant:  kccommon.VariantStructure,
+				Kind:     "knowledge_graph",
+				Content:  `{"name":"EntityA","description":"desc"}`,
+				Meta:     map[string]any{"name": "EntityA", "entity_type": "entity", "source_chunk_ids": []string{"c1"}},
+			},
+			wikiContributionTestProduct("entity-a", "body", "c1"),
+		},
+	}
+
+	consumer := NewConsumer(
+		observer,
+		WithReader(reader),
+		WithWriter(writer),
+		withWikiContributionStore(contrib),
+		WithDeduperFactory(func(context.Context, string) (Deduper, error) { return noopBatchDeduper{}, nil }),
+	)
+	consumer.db = db
+
+	consumer.processClaim(t.Context(), cr)
+
+	if writer.calls == 0 || contrib.puts == 0 {
+		t.Fatalf("expected writer and contribution writes to run unlocked: writerCalls=%d contribPuts=%d", writer.calls, contrib.puts)
+	}
+}
+
+// TestConsumerPurgesGhostEngineDataWhenDatasetDeletedDuringEngineWrite verifies
+// the segmented short-tx fence + fallback exact-kb_id ES purge: when a dataset
+// is deleted concurrently WHILE an unlocked ES write (WriteMerged or
+// commitWikiContributions) is executing, the post-write DB fence detects
+// errDatasetDeleted, immediately runs DeleteChunks({"kb_id": kb}) outside any
+// DB lock to wipe the ghost rows (leaving sibling datasets intact), and
+// finalizes the running dataset_log.
+func TestConsumerPurgesGhostEngineDataWhenDatasetDeletedDuringEngineWrite(t *testing.T) {
+	for _, phase := range []string{"during_write_merged", "during_commit_wiki_contributions"} {
+		t.Run(phase, func(t *testing.T) {
+			db, s := newDeletedDatasetTestDB(t)
+			seedTestKnowledgebase(t, db, "kb-ghost", "tenant-1")
+			seedTestKnowledgebase(t, db, "kb-sibling", "tenant-1")
+			seedTestDocument(t, db, "kb-ghost", "tenant-1", "doc-1")
+
+			if err := s.Publish(t.Context(), "tenant-1", "kb-ghost", "doc-1", string(EventTypeCompleted),
+				[]string{"wiki"}, []string{kccommon.TaskTypeWiki}); err != nil {
+				t.Fatal(err)
+			}
+			cr, ok, err := s.Claim(t.Context(), "kb-ghost")
+			if err != nil || !ok {
+				t.Fatalf("Claim: ok=%v err=%v", ok, err)
+			}
+
+			previousNav := nav.GetNavService()
+			nav.SetNavService(&recordingNavService{})
+			t.Cleanup(func() { nav.SetNavService(previousNav) })
+
+			eng := &purgeTrackingEngine{
+				rows: []map[string]interface{}{
+					{"_index": "ragflow_tenant-1", "id": "sibling-row", "kb_id": "kb-sibling"},
+				},
+			}
+			observer := &lockStateObserverClaimer{Claimer: s}
+			writer := &lockAssertingWriter{t: t, inLock: &observer.inLock}
+			contrib := &recordingContributionStore{}
+			if phase == "during_write_merged" {
+				writer.onWrite = func() {
+					// Simulate an ES row landing in the shared tenant index while
+					// DeleteDatasetTx commits concurrently (possible with 0ms lock
+					// wait because no DB transaction is held during WriteMerged).
+					_, _ = eng.InsertChunks(t.Context(), []map[string]interface{}{
+						{"id": "ghost-merged", "kb_id": "kb-ghost"},
+					}, "ragflow_tenant-1", "kb-ghost", "")
+					deleteTestDatasetRows(t, db, "kb-ghost")
+				}
+			} else {
+				contrib.onBeforePut = func() {
+					_, _ = eng.InsertChunks(t.Context(), []map[string]interface{}{
+						{"id": "ghost-contrib", "kb_id": "kb-ghost"},
+					}, "ragflow_tenant-1", "kb-ghost", "")
+					deleteTestDatasetRows(t, db, "kb-ghost")
+				}
+			}
+
+			reader := &hookReader{
+				products: []kccommon.Product{
+					wikiContributionTestProduct("entity-ghost", "body", "c1"),
+				},
+			}
+			consumer := NewConsumer(
+				observer,
+				WithReader(reader),
+				WithWriter(writer),
+				withWikiContributionStore(contrib),
+				WithDeduperFactory(func(context.Context, string) (Deduper, error) { return noopBatchDeduper{}, nil }),
+			)
+			consumer.db = db
+			consumer.docEngine = eng
+
+			consumer.processClaim(t.Context(), cr)
+
+			if eng.countForKB("kb-ghost") != 0 {
+				t.Fatalf("ghost rows for deleted kb-ghost survived after fallback purge: count=%d", eng.countForKB("kb-ghost"))
+			}
+			if eng.countForKB("kb-sibling") != 1 {
+				t.Fatalf("sibling dataset rows were damaged: count=%d, want 1", eng.countForKB("kb-sibling"))
+			}
+			foundExactPurge := false
+			for _, call := range eng.delCalls {
+				if call.indexName == "ragflow_tenant-1" && call.datasetID == "kb-ghost" &&
+					len(call.cond) == 1 && call.cond["kb_id"] == "kb-ghost" {
+					foundExactPurge = true
+				}
+			}
+			if !foundExactPurge {
+				t.Fatalf("expected exact kb_id fallback DeleteChunks sweep, got calls=%+v", eng.delCalls)
+			}
+			assertCompileTablesZero(t, db, "kb-ghost")
+			assertNoRunningDatasetLogs(t, db, "kb-ghost")
+		})
+	}
+}
+
+func assertNoRunningDatasetLogs(t *testing.T, db *gorm.DB, kbID string) {
+	t.Helper()
+	var logs []entity.PipelineOperationLog
+	if err := db.Where("kb_id = ?", kbID).Find(&logs).Error; err != nil {
+		t.Fatalf("query dataset logs for %s: %v", kbID, err)
+	}
+	if len(logs) == 0 {
+		t.Fatalf("expected dataset log rows for %s to have been created and finalized", kbID)
+	}
+	for _, logRow := range logs {
+		if logRow.OperationStatus != "CANCEL" || logRow.Progress != -1 {
+			t.Fatalf("dataset log %s was not finalized on deleted dataset exit: status=%q progress=%v",
+				logRow.ID, logRow.OperationStatus, logRow.Progress)
+		}
+	}
+}
+
+// TestConsumerFinalizesDatasetLogWhenDatasetDeleted verifies that all three
+// deleted-dataset early-exit paths in processClaim (heartbeat loss, mid-batch
+// errDatasetDeleted, and Ack errDatasetDeleted) finalize any RUNNING
+// PipelineOperationLog row to CANCEL instead of leaving it orphaned.
+func TestConsumerFinalizesDatasetLogWhenDatasetDeleted(t *testing.T) {
+	t.Run("mid-batch errDatasetDeleted", func(t *testing.T) {
+		db, s := newDeletedDatasetTestDB(t)
+		seedTestKnowledgebase(t, db, "kb-log-batch", "tenant-1")
+		seedTestDocument(t, db, "kb-log-batch", "tenant-1", "doc-1")
+		if err := s.Publish(t.Context(), "tenant-1", "kb-log-batch", "doc-1", string(EventTypeCompleted),
+			[]string{"structure"}, []string{kccommon.TaskTypeGraph}); err != nil {
+			t.Fatal(err)
+		}
+		cr, ok, err := s.Claim(t.Context(), "kb-log-batch")
+		if err != nil || !ok {
+			t.Fatalf("Claim: ok=%v err=%v", ok, err)
+		}
+		previousNav := nav.GetNavService()
+		nav.SetNavService(&recordingNavService{})
+		t.Cleanup(func() { nav.SetNavService(previousNav) })
+
+		reader := &hookReader{
+			products: []kccommon.Product{{
+				ID: "p-1", TenantID: "tenant-1", DocID: "doc-1",
+				Variant: kccommon.VariantStructure, Kind: "knowledge_graph",
+				Content: `{"name":"E","description":"d"}`,
+				Meta:    map[string]any{"name": "E", "entity_type": "entity"},
+			}},
+			onLoad: func() { deleteTestDatasetRows(t, db, "kb-log-batch") },
+		}
+		consumer := NewConsumer(
+			s,
+			WithReader(reader),
+			WithWriter(&hookWriter{}),
+			withWikiContributionStore(&recordingContributionStore{}),
+			WithDeduperFactory(func(context.Context, string) (Deduper, error) { return noopBatchDeduper{}, nil }),
+		)
+		consumer.db = db
+		consumer.processClaim(t.Context(), cr)
+		assertNoRunningDatasetLogs(t, db, "kb-log-batch")
+	})
+
+	t.Run("heartbeat loss after dataset delete", func(t *testing.T) {
+		db, s := newDeletedDatasetTestDB(t)
+		seedTestKnowledgebase(t, db, "kb-log-hb", "tenant-1")
+		seedTestDocument(t, db, "kb-log-hb", "tenant-1", "doc-1")
+		if err := s.Publish(t.Context(), "tenant-1", "kb-log-hb", "doc-1", string(EventTypeCompleted),
+			[]string{"structure"}, []string{kccommon.TaskTypeGraph}); err != nil {
+			t.Fatal(err)
+		}
+		cr, ok, err := s.Claim(t.Context(), "kb-log-hb")
+		if err != nil || !ok {
+			t.Fatalf("Claim: ok=%v err=%v", ok, err)
+		}
+		started := make(chan struct{})
+		slowReader := &blockingReader{
+			onStart: func(ctx context.Context) {
+				close(started)
+				<-ctx.Done()
+			},
+		}
+		consumer := NewConsumer(
+			s,
+			WithHeartbeat(15*time.Millisecond),
+			WithReader(slowReader),
+			WithWriter(&hookWriter{}),
+			withWikiContributionStore(&recordingContributionStore{}),
+		)
+		consumer.db = db
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			consumer.processClaim(t.Context(), cr)
+		}()
+		<-started
+		deleteTestDatasetRows(t, db, "kb-log-hb")
+		<-done
+		assertNoRunningDatasetLogs(t, db, "kb-log-hb")
+	})
+
+	t.Run("ack errDatasetDeleted", func(t *testing.T) {
+		db, s := newDeletedDatasetTestDB(t)
+		seedTestKnowledgebase(t, db, "kb-log-ack", "tenant-1")
+		seedTestDocument(t, db, "kb-log-ack", "tenant-1", "doc-1")
+		if err := s.Publish(t.Context(), "tenant-1", "kb-log-ack", "doc-1", string(EventTypeCompleted),
+			[]string{"wiki"}, []string{kccommon.TaskTypeWiki}); err != nil {
+			t.Fatal(err)
+		}
+		cr, ok, err := s.Claim(t.Context(), "kb-log-ack")
+		if err != nil || !ok {
+			t.Fatalf("Claim: ok=%v err=%v", ok, err)
+		}
+		previousNav := nav.GetNavService()
+		nav.SetNavService(&recordingNavService{})
+		t.Cleanup(func() { nav.SetNavService(previousNav) })
+
+		// Delete the dataset right before Ack runs.
+		ackHook := &beforeAckClaimer{
+			Claimer:   s,
+			beforeAck: func() { deleteTestDatasetRows(t, db, "kb-log-ack") },
+		}
+		consumer := NewConsumer(
+			ackHook,
+			WithReader(&hookReader{}),
+			WithWriter(&hookWriter{}),
+			withWikiContributionStore(&recordingContributionStore{}),
+			WithDeduperFactory(func(context.Context, string) (Deduper, error) { return noopBatchDeduper{}, nil }),
+		)
+		consumer.db = db
+		consumer.processClaim(t.Context(), cr)
+		assertNoRunningDatasetLogs(t, db, "kb-log-ack")
+	})
+}
+
+type beforeAckClaimer struct {
+	Claimer
+	beforeAck func()
+}
+
+func (b *beforeAckClaimer) Ack(ctx context.Context, datasetID, token string, batch []BacklogEntry) (int, error) {
+	if b.beforeAck != nil {
+		b.beforeAck()
+	}
+	return b.Claimer.Ack(ctx, datasetID, token, batch)
 }

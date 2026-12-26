@@ -21,8 +21,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"ragflow/internal/common"
@@ -146,15 +146,12 @@ type Claimer interface {
 	// batch is re-marked pending (not deleted) so it is reclaimed and re-checked
 	CancelInflight(ctx context.Context, datasetID, token string) error
 
-	// WithDatasetLock executes fn while holding an exclusive per-dataset lock
-	// that serializes against both writer side effects and dataset rebuilds
-	// (RebuildDataset). It is the synchronization that closes the TOCTOU gap
-	// between a worker's claim validation and its destructive write: the caller
-	// must compare its claim token and perform the write inside fn. fn
-	// runs inside a transaction that holds the dataset row lock for its whole
-	// duration (MySQL) or a per-row mutex (Fake), so rebuild and writes are
-	// mutually exclusive. claimToken is read under the lock; the caller must not
-	// re-read it on a separate connection.
+	// WithDatasetLock executes fn while holding a short exclusive per-dataset
+	// lock (SELECT ... FOR UPDATE in MySQL, or a per-row mutex in Fake).
+	// Callers must keep fn fast and DB-only (for example, checking claimToken
+	// and dataset liveness) and never execute remote ES HTTP or LLM I/O inside
+	// fn. claimToken is read under the lock; the caller must not re-read it on
+	// a separate connection.
 	WithDatasetLock(ctx context.Context, datasetID string, fn func(claimToken string) error) error
 
 	// SubscribeNotify returns a channel of dataset ids pushed by Publish, or nil
@@ -181,36 +178,6 @@ type mysqlScheduler struct {
 	holder         string
 	leaseTTL       time.Duration
 	claimBatchSize int
-	hasKBTable     atomic.Bool
-	hasDirtyTable  atomic.Bool
-}
-
-func (s *mysqlScheduler) hasKnowledgebaseTable(ctx context.Context) bool {
-	if s.db == nil {
-		return false
-	}
-	if s.hasKBTable.Load() {
-		return true
-	}
-	if s.db.WithContext(ctx).Migrator().HasTable(&entity.Knowledgebase{}) {
-		s.hasKBTable.Store(true)
-		return true
-	}
-	return false
-}
-
-func (s *mysqlScheduler) hasWikiDirtyTable(ctx context.Context) bool {
-	if s.db == nil {
-		return false
-	}
-	if s.hasDirtyTable.Load() {
-		return true
-	}
-	if s.db.WithContext(ctx).Migrator().HasTable(&entity.WikiDocumentDirty{}) {
-		s.hasDirtyTable.Store(true)
-		return true
-	}
-	return false
 }
 
 func knowledgebaseExists(tx *gorm.DB, datasetID string, forUpdate bool) (bool, error) {
@@ -229,31 +196,44 @@ func knowledgebaseExists(tx *gorm.DB, datasetID string, forUpdate bool) (bool, e
 	return true, nil
 }
 
-// deleteOrphanDatasetCompileStateTx removes scheduling, queue, and optional
-// wiki-dirty rows for a dataset that no longer exists in knowledgebase.
-func deleteOrphanDatasetCompileStateTx(tx *gorm.DB, datasetID string, includeWikiDirty bool) error {
+func documentExistsInDataset(tx *gorm.DB, datasetID, docID string) (bool, error) {
+	var id string
+	err := tx.Model(&entity.Document{}).
+		Select("id").
+		Where("id = ? AND kb_id = ?", docID, datasetID).
+		Take(&id).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// deleteOrphanDatasetCompileStateTx removes scheduling, queue, and wiki-dirty
+// rows for a dataset that no longer exists in knowledgebase, following the
+// global knowledge_compile_docs -> inflight/backlog/wiki_document_dirty order.
+func deleteOrphanDatasetCompileStateTx(tx *gorm.DB, datasetID string) error {
+	if err := tx.Where("dataset_id = ?", datasetID).Delete(&entity.KnowledgeCompileDataset{}).Error; err != nil {
+		return err
+	}
 	if err := tx.Where("dataset_id = ?", datasetID).Delete(&entity.KnowledgeCompileInflight{}).Error; err != nil {
 		return err
 	}
 	if err := tx.Where("dataset_id = ?", datasetID).Delete(&entity.KnowledgeCompileBacklog{}).Error; err != nil {
 		return err
 	}
-	if err := tx.Where("dataset_id = ?", datasetID).Delete(&entity.KnowledgeCompileDataset{}).Error; err != nil {
+	if err := tx.Where("dataset_id = ?", datasetID).Delete(&entity.WikiDocumentDirty{}).Error; err != nil {
 		return err
-	}
-	if includeWikiDirty {
-		if err := tx.Where("dataset_id = ?", datasetID).Delete(&entity.WikiDocumentDirty{}).Error; err != nil {
-			return err
-		}
 	}
 	return nil
 }
 
 func (s *mysqlScheduler) cleanupDeletedDatasetState(ctx context.Context, datasetID string) {
-	if s.db == nil || !s.hasKnowledgebaseTable(ctx) {
+	if s.db == nil {
 		return
 	}
-	includeDirty := s.hasWikiDirtyTable(ctx)
 	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		exists, err := knowledgebaseExists(tx, datasetID, true)
 		if err != nil || exists {
@@ -265,7 +245,7 @@ func (s *mysqlScheduler) cleanupDeletedDatasetState(ctx context.Context, dataset
 			Take(&row).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		return deleteOrphanDatasetCompileStateTx(tx, datasetID, includeDirty)
+		return deleteOrphanDatasetCompileStateTx(tx, datasetID)
 	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted}); err != nil {
 		common.Warn("knowledge_compile: failed to clean up deleted dataset compile state",
 			zap.String("dataset_id", datasetID), zap.Error(err))
@@ -348,8 +328,7 @@ func (s *mysqlScheduler) publishEntry(ctx context.Context, tenantID, datasetID s
 	if s.db == nil {
 		return nil
 	}
-	checkKB := s.hasKnowledgebaseTable(ctx)
-	var dropped bool
+	var dropReason string
 	// KnowledgeCompileDataset.dataset_id is the PRIMARY KEY, so the SELECT ... FOR
 	// UPDATE below also takes an InnoDB gap lock for a not-yet-existing dataset;
 	// concurrent publishers for the same dataset serialize on that lock and the
@@ -360,13 +339,26 @@ func (s *mysqlScheduler) publishEntry(ctx context.Context, tenantID, datasetID s
 		// Lock knowledgebase before knowledge_compile_docs (matching
 		// DeleteDatasetTx's lock order) so a late publish after dataset delete
 		// never resurrects knowledge_compile_docs or backlog rows.
-		if checkKB {
-			exists, existsErr := knowledgebaseExists(tx, datasetID, true)
-			if existsErr != nil {
-				return existsErr
+		exists, existsErr := knowledgebaseExists(tx, datasetID, true)
+		if existsErr != nil {
+			return existsErr
+		}
+		if !exists {
+			dropReason = "deleted_dataset"
+			return nil
+		}
+		// Under READ COMMITTED after locking knowledgebase, verify non-delete
+		// single-document events still reference a live document in this dataset
+		// (non-locking read so we never invert document -> knowledgebase lock
+		// order). A late doc_completed arriving after document deletion is
+		// dropped silently so it cannot overwrite doc_deleted in the same batch.
+		if EventType(entry.EventType) != EventTypeDeleted && strings.TrimSpace(entry.DocID) != "" {
+			docExists, docErr := documentExistsInDataset(tx, datasetID, entry.DocID)
+			if docErr != nil {
+				return docErr
 			}
-			if !exists {
-				dropped = true
+			if !docExists {
+				dropReason = "deleted_document"
 				return nil
 			}
 		}
@@ -401,8 +393,9 @@ func (s *mysqlScheduler) publishEntry(ctx context.Context, tenantID, datasetID s
 	if err != nil {
 		return fmt.Errorf("knowledge_compile: publish backlog %s: %w", datasetID, err)
 	}
-	if dropped {
-		common.Info("knowledge_compile: skipping publish for deleted dataset",
+	if dropReason != "" {
+		common.Info("knowledge_compile: skipping publish",
+			zap.String("reason", dropReason),
 			zap.String("dataset_id", datasetID),
 			zap.String("tenant_id", tenantID),
 			zap.String("doc_id", entry.DocID),
@@ -417,39 +410,31 @@ func (s *mysqlScheduler) publishEntry(ctx context.Context, tenantID, datasetID s
 	return s.notify(ctx, datasetID)
 }
 
-// WithDatasetLock executes fn under an exclusive per-dataset row lock. It locks
-// the dataset row (SELECT ... FOR UPDATE) and runs fn inside the same
-// transaction, so the row lock is held for the entire duration of fn and any
-// concurrent WithDatasetLock on the same dataset blocks until fn returns. This
-// is what makes a worker's claim-token check + destructive write atomic against
-// a concurrent RebuildDataset or DeleteDatasetTx.
+// WithDatasetLock executes fn under a short exclusive per-dataset row lock
+// (SELECT ... FOR UPDATE) inside a transaction. Callers must keep fn fast and
+// DB-only — never perform remote ES HTTP or LLM calls while holding the lock.
 //
 // The claim token passed to fn is read within this transaction, so the check in
 // fn does not need (and must not attempt) a separate DB read that would deadlock
-// against the held row lock. fn runs inside the transaction; if it returns an
-// error the transaction is rolled back
-// and the error is propagated unchanged (any DB write performed inside fn is
-// rolled back, so no partial side effect persists on an aborted write).
+// against the held row lock. If fn returns an error the transaction is rolled
+// back and the error is propagated unchanged.
 func (s *mysqlScheduler) WithDatasetLock(ctx context.Context, datasetID string, fn func(claimToken string) error) error {
 	if s.db == nil {
 		// No DB (test/no-op scheduler): nothing to serialize against.
 		return fn("")
 	}
-	checkKB := s.hasKnowledgebaseTable(ctx)
 	var cleanupOrphan bool
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var row entity.KnowledgeCompileDataset
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("dataset_id = ?", datasetID).First(&row).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			if checkKB {
-				exists, existsErr := knowledgebaseExists(tx, datasetID, false)
-				if existsErr != nil {
-					return existsErr
-				}
-				if !exists {
-					return errDatasetDeleted
-				}
+			exists, existsErr := knowledgebaseExists(tx, datasetID, false)
+			if existsErr != nil {
+				return existsErr
+			}
+			if !exists {
+				return errDatasetDeleted
 			}
 			// Do not FirstOrCreate a ghost scheduling row when it is absent:
 			// a worker holding a claim token observes the empty token mismatch
@@ -459,15 +444,13 @@ func (s *mysqlScheduler) WithDatasetLock(ctx context.Context, datasetID string, 
 		if err != nil {
 			return err
 		}
-		if checkKB {
-			exists, existsErr := knowledgebaseExists(tx, datasetID, false)
-			if existsErr != nil {
-				return existsErr
-			}
-			if !exists {
-				cleanupOrphan = true
-				return errDatasetDeleted
-			}
+		exists, existsErr := knowledgebaseExists(tx, datasetID, false)
+		if existsErr != nil {
+			return existsErr
+		}
+		if !exists {
+			cleanupOrphan = true
+			return errDatasetDeleted
 		}
 		return fn(row.ClaimToken)
 	}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -482,7 +465,7 @@ func (s *mysqlScheduler) WithDatasetLock(ctx context.Context, datasetID string, 
 // claimBatchSize entries from backlog to inflight, and stamps the lease. The
 // callers (Claim and TryClaim) differ only in how they pick the datasetID; the
 // claim itself is identical so both share this helper and stay race-free.
-func (s *mysqlScheduler) claimRow(ctx context.Context, tx *gorm.DB, datasetID string, checkKB, includeDirty bool) (ClaimResult, bool, error) {
+func (s *mysqlScheduler) claimRow(ctx context.Context, tx *gorm.DB, datasetID string) (ClaimResult, bool, error) {
 	var row entity.KnowledgeCompileDataset
 	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 		Where("dataset_id = ?", datasetID).First(&row).Error; err != nil {
@@ -491,19 +474,17 @@ func (s *mysqlScheduler) claimRow(ctx context.Context, tx *gorm.DB, datasetID st
 		}
 		return ClaimResult{}, false, err
 	}
-	if checkKB {
-		exists, existsErr := knowledgebaseExists(tx, datasetID, false)
-		if existsErr != nil {
-			return ClaimResult{}, false, existsErr
+	exists, existsErr := knowledgebaseExists(tx, datasetID, false)
+	if existsErr != nil {
+		return ClaimResult{}, false, existsErr
+	}
+	if !exists {
+		if err := deleteOrphanDatasetCompileStateTx(tx, datasetID); err != nil {
+			return ClaimResult{}, false, err
 		}
-		if !exists {
-			if err := deleteOrphanDatasetCompileStateTx(tx, datasetID, includeDirty); err != nil {
-				return ClaimResult{}, false, err
-			}
-			common.Info("knowledge_compile: cleaned orphan compile state for deleted dataset during claim",
-				zap.String("dataset_id", datasetID))
-			return ClaimResult{}, false, nil
-		}
+		common.Info("knowledge_compile: cleaned orphan compile state for deleted dataset during claim",
+			zap.String("dataset_id", datasetID))
+		return ClaimResult{}, false, nil
 	}
 	now := time.Now()
 	liveLease := row.ClaimOwner != "" && row.ClaimExpiresAt != nil && row.ClaimExpiresAt.After(now)
@@ -562,12 +543,10 @@ func (s *mysqlScheduler) Claim(ctx context.Context, datasetID string) (ClaimResu
 	if s.db == nil {
 		return ClaimResult{}, false, nil
 	}
-	checkKB := s.hasKnowledgebaseTable(ctx)
-	includeDirty := s.hasWikiDirtyTable(ctx)
 	var res ClaimResult
 	var acquired bool
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		cr, ok, e := s.claimRow(ctx, tx, datasetID, checkKB, includeDirty)
+		cr, ok, e := s.claimRow(ctx, tx, datasetID)
 		if e != nil {
 			return e
 		}
@@ -584,7 +563,6 @@ func (s *mysqlScheduler) Ack(ctx context.Context, datasetID, token string, batch
 	if s.db == nil {
 		return 0, nil
 	}
-	checkKB := s.hasKnowledgebaseTable(ctx)
 	var remaining int
 	var cleanupOrphan bool
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -596,15 +574,13 @@ func (s *mysqlScheduler) Ack(ctx context.Context, datasetID, token string, batch
 			}
 			return err
 		}
-		if checkKB {
-			exists, existsErr := knowledgebaseExists(tx, datasetID, false)
-			if existsErr != nil {
-				return existsErr
-			}
-			if !exists {
-				cleanupOrphan = true
-				return errDatasetDeleted
-			}
+		exists, existsErr := knowledgebaseExists(tx, datasetID, false)
+		if existsErr != nil {
+			return existsErr
+		}
+		if !exists {
+			cleanupOrphan = true
+			return errDatasetDeleted
 		}
 		if row.ClaimToken != token {
 			return ErrClaimTokenMismatch
@@ -792,15 +768,13 @@ func (s *mysqlScheduler) TouchClaim(ctx context.Context, datasetID, token string
 	if s.db == nil {
 		return false, nil
 	}
-	if s.hasKnowledgebaseTable(ctx) {
-		exists, err := knowledgebaseExists(s.db.WithContext(ctx), datasetID, false)
-		if err != nil {
-			return false, err
-		}
-		if !exists {
-			s.cleanupDeletedDatasetState(context.WithoutCancel(ctx), datasetID)
-			return false, nil
-		}
+	exists, err := knowledgebaseExists(s.db.WithContext(ctx), datasetID, false)
+	if err != nil {
+		return false, err
+	}
+	if !exists {
+		s.cleanupDeletedDatasetState(context.WithoutCancel(ctx), datasetID)
+		return false, nil
 	}
 	res := s.db.WithContext(ctx).Model(&entity.KnowledgeCompileDataset{}).
 		Where("dataset_id = ? AND claim_token = ?", datasetID, token).
@@ -827,8 +801,6 @@ func (s *mysqlScheduler) TryClaim(ctx context.Context) (ClaimResult, bool, error
 	if s.db == nil {
 		return ClaimResult{}, false, nil
 	}
-	checkKB := s.hasKnowledgebaseTable(ctx)
-	includeDirty := s.hasWikiDirtyTable(ctx)
 	var res ClaimResult
 	var acquired bool
 	// Candidate reads precede the dataset lock. Read committed ensures the
@@ -839,7 +811,7 @@ func (s *mysqlScheduler) TryClaim(ctx context.Context) (ClaimResult, bool, error
 		if id, ok, err := s.findClaimableID(ctx, tx, now); err != nil {
 			return err
 		} else if ok {
-			cr, ok, e := s.claimRow(ctx, tx, id, checkKB, includeDirty)
+			cr, ok, e := s.claimRow(ctx, tx, id)
 			if e != nil {
 				return e
 			}
@@ -850,7 +822,7 @@ func (s *mysqlScheduler) TryClaim(ctx context.Context) (ClaimResult, bool, error
 		if id, ok, e := s.reclaimOne(ctx, tx, now); e != nil {
 			return e
 		} else if ok {
-			cr, ok, e := s.claimRow(ctx, tx, id, checkKB, includeDirty)
+			cr, ok, e := s.claimRow(ctx, tx, id)
 			if e != nil {
 				return e
 			}

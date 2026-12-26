@@ -24,10 +24,35 @@ func newSQLTestScheduler(t *testing.T) *mysqlScheduler {
 	}
 	t.Cleanup(func() { pool.Close() })
 	scheduler := newScheduler(db, nil, "worker", time.Minute)
-	if err := db.AutoMigrate(&entity.KnowledgeCompileDataset{}, &entity.KnowledgeCompileBacklog{}, &entity.KnowledgeCompileInflight{}); err != nil {
+	if err := db.AutoMigrate(
+		&entity.Knowledgebase{},
+		&entity.Document{},
+		&entity.KnowledgeCompileDataset{},
+		&entity.KnowledgeCompileBacklog{},
+		&entity.KnowledgeCompileInflight{},
+		&entity.WikiDocumentDirty{},
+	); err != nil {
 		t.Fatal(err)
 	}
 	return scheduler
+}
+
+func seedSQLSchedulerKBAndDocs(t *testing.T, db *gorm.DB, tenantID, kbID string, docIDs ...string) {
+	t.Helper()
+	if err := db.Exec(
+		"INSERT OR IGNORE INTO knowledgebase (id, tenant_id, name, embd_id, permission, created_by, parser_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		kbID, tenantID, "KB "+kbID, "embd", "me", tenantID, "general",
+	).Error; err != nil {
+		t.Fatalf("seed knowledgebase %s: %v", kbID, err)
+	}
+	for _, docID := range docIDs {
+		if err := db.Exec(
+			"INSERT OR IGNORE INTO document (id, kb_id, name, parser_id, parser_config, type, created_by, suffix, location) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			docID, kbID, "Doc "+docID, "general", "{}", "pdf", tenantID, "pdf", "",
+		).Error; err != nil {
+			t.Fatalf("seed document %s/%s: %v", kbID, docID, err)
+		}
+	}
 }
 
 func assertSQLQueueCounts(t *testing.T, s *mysqlScheduler, datasetID string, backlog, inflight int64) {
@@ -49,6 +74,8 @@ func assertSQLQueueCounts(t *testing.T, s *mysqlScheduler, datasetID string, bac
 func TestSQLSchedulerPreservesDuplicatesAndClosedBatches(t *testing.T) {
 	s := newSQLTestScheduler(t)
 	s.claimBatchSize = 2
+	seedSQLSchedulerKBAndDocs(t, s.db, "tenant", "kb", "same")
+	seedSQLSchedulerKBAndDocs(t, s.db, "other-tenant", "other-kb", "same-other")
 	entries := []BacklogEntry{
 		{DocID: "same", EventType: "doc_completed", Variants: []string{"wiki"}, TaskTypes: []string{"Wiki"}},
 		{DocID: "same", EventType: "doc_completed", Variants: []string{"wiki"}, TaskTypes: []string{"Wiki"}},
@@ -59,7 +86,7 @@ func TestSQLSchedulerPreservesDuplicatesAndClosedBatches(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := s.Publish(t.Context(), "other-tenant", "other-kb", "same", "doc_completed", nil, nil); err != nil {
+	if err := s.Publish(t.Context(), "other-tenant", "other-kb", "same-other", "doc_completed", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	first, ok, err := s.Claim(t.Context(), "kb")
@@ -101,6 +128,7 @@ func TestSQLSchedulerPreservesDuplicatesAndClosedBatches(t *testing.T) {
 
 func TestSQLSchedulerCancellationAndExpiredLeaseRecovery(t *testing.T) {
 	s := newSQLTestScheduler(t)
+	seedSQLSchedulerKBAndDocs(t, s.db, "tenant", "kb", "first")
 	if err := s.Publish(t.Context(), "tenant", "kb", "first", "doc_completed", []string{"structure"}, []string{"Graph"}); err != nil {
 		t.Fatal(err)
 	}
@@ -138,6 +166,7 @@ func TestSQLSchedulerCancellationAndExpiredLeaseRecovery(t *testing.T) {
 
 func TestSQLSchedulerClaimRollsBackQueueMoveOnFailure(t *testing.T) {
 	s := newSQLTestScheduler(t)
+	seedSQLSchedulerKBAndDocs(t, s.db, "tenant", "kb", "doc")
 	if err := s.Publish(t.Context(), "tenant", "kb", "doc", "doc_completed", nil, nil); err != nil {
 		t.Fatal(err)
 	}

@@ -17,6 +17,7 @@
 package dataset
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"ragflow/internal/common"
 	"ragflow/internal/dao"
 	"ragflow/internal/entity"
+	"ragflow/internal/storage"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -205,4 +207,137 @@ func TestDeleteDatasetTxLocksKnowledgeCompileRow(t *testing.T) {
 		t.Fatal("DeleteDatasetTx must lock knowledge_compile_docs FOR UPDATE before deleting compile state")
 	}
 	assertDatasetCompileStateCounts(t, db, "kb-1", 0)
+}
+
+type failingDatasetCleanupStorage struct {
+	storage.Storage
+	objectErr   error
+	bucketErr   error
+	objectCalls int
+	bucketCalls int
+}
+
+func (s *failingDatasetCleanupStorage) ObjectExists(_ context.Context, _, _ string) (bool, error) {
+	s.objectCalls++
+	return false, s.objectErr
+}
+
+func (s *failingDatasetCleanupStorage) Remove(_ context.Context, _, _ string, _ ...string) error {
+	return s.objectErr
+}
+
+func (s *failingDatasetCleanupStorage) BucketExistsWithError(_ context.Context, _ string) (bool, error) {
+	s.bucketCalls++
+	return false, s.bucketErr
+}
+
+func (s *failingDatasetCleanupStorage) RemoveBucket(_ context.Context, _ string) error {
+	return s.bucketErr
+}
+
+type deadlineRecordingEngine struct {
+	datasetRowEngine
+	chunkDeadlines    []time.Time
+	metadataDeadlines []time.Time
+	chunkCtxErrs      []error
+	metadataCtxErrs   []error
+}
+
+func (e *deadlineRecordingEngine) DeleteChunks(ctx context.Context, cond map[string]interface{}, index, datasetID string) (int64, error) {
+	if dl, ok := ctx.Deadline(); ok {
+		e.chunkDeadlines = append(e.chunkDeadlines, dl)
+	}
+	e.chunkCtxErrs = append(e.chunkCtxErrs, ctx.Err())
+	return e.datasetRowEngine.DeleteChunks(ctx, cond, index, datasetID)
+}
+
+func (e *deadlineRecordingEngine) DeleteMetadata(ctx context.Context, cond map[string]interface{}, tenantID string) (int64, error) {
+	if dl, ok := ctx.Deadline(); ok {
+		e.metadataDeadlines = append(e.metadataDeadlines, dl)
+	}
+	e.metadataCtxErrs = append(e.metadataCtxErrs, ctx.Err())
+	return e.datasetRowEngine.DeleteMetadata(ctx, cond, tenantID)
+}
+
+// TestCleanupDatasetExternalRunsEngineCleanupIndependentlyOfStorage pins that
+// engine cleanup always runs with its own detached timeout budget even when
+// object storage is nil, returns errors, or the request context was canceled.
+func TestCleanupDatasetExternalRunsEngineCleanupIndependentlyOfStorage(t *testing.T) {
+	const (
+		kbID    = "kb-1"
+		otherID = "kb-2"
+		index   = "ragflow_tenant-1"
+	)
+	plan := DatasetCleanupPlan{
+		KBID:         kbID,
+		TenantID:     "tenant-1",
+		DatasetName:  "Dataset (kb-1)",
+		DocLocations: []string{"doc-a.pdf", "doc-b.pdf"},
+	}
+
+	t.Run("storage nil still cleans engine", func(t *testing.T) {
+		factory := storage.GetStorageFactory()
+		previous := factory.GetStorage()
+		factory.SetStorage(nil)
+		t.Cleanup(func() { factory.SetStorage(previous) })
+
+		eng := &deadlineRecordingEngine{
+			datasetRowEngine: datasetRowEngine{
+				rows: append(seedDatasetRows(index, kbID, "a"), seedDatasetRows(index, otherID, "b")...),
+			},
+		}
+		svc := &DatasetService{docEngine: eng}
+		reqCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		svc.CleanupDatasetExternal(reqCtx, plan)
+
+		if len(eng.chunkCalls) != 1 || eng.chunkCalls[0].cond["kb_id"] != kbID {
+			t.Fatalf("engine DeleteChunks calls = %+v, want 1 exact kb_id delete", eng.chunkCalls)
+		}
+		if len(eng.metadataCalls) != 1 || eng.metadataCalls[0].cond["kb_id"] != kbID {
+			t.Fatalf("engine DeleteMetadata calls = %+v, want 1 exact kb_id delete", eng.metadataCalls)
+		}
+		if len(eng.chunkDeadlines) != 1 || eng.chunkCtxErrs[0] != nil {
+			t.Fatalf("engine DeleteChunks did not receive live detached deadline ctx: deadlines=%v errs=%v", eng.chunkDeadlines, eng.chunkCtxErrs)
+		}
+		for _, id := range eng.rowIDs() {
+			if id[0] == 'a' {
+				t.Fatalf("deleted dataset row survived when storage was nil: %v", eng.rowIDs())
+			}
+		}
+	})
+
+	t.Run("storage errors do not skip engine cleanup", func(t *testing.T) {
+		failingStore := &failingDatasetCleanupStorage{
+			objectErr: errors.New("minio object timeout"),
+			bucketErr: errors.New("minio bucket timeout"),
+		}
+		factory := storage.GetStorageFactory()
+		previous := factory.GetStorage()
+		factory.SetStorage(failingStore)
+		t.Cleanup(func() { factory.SetStorage(previous) })
+
+		eng := &deadlineRecordingEngine{
+			datasetRowEngine: datasetRowEngine{
+				rows: append(seedDatasetRows(index, kbID, "a"), seedDatasetRows(index, otherID, "b")...),
+			},
+		}
+		svc := &DatasetService{docEngine: eng}
+		svc.CleanupDatasetExternal(t.Context(), plan)
+
+		if failingStore.objectCalls != 2 || failingStore.bucketCalls != 1 {
+			t.Fatalf("storage cleanup calls = objects:%d bucket:%d, want 2/1", failingStore.objectCalls, failingStore.bucketCalls)
+		}
+		if len(eng.chunkCalls) != 1 || len(eng.metadataCalls) != 1 {
+			t.Fatalf("engine cleanup calls = chunks:%d meta:%d, want 1/1", len(eng.chunkCalls), len(eng.metadataCalls))
+		}
+		if len(eng.chunkDeadlines) != 1 || len(eng.metadataDeadlines) != 1 || eng.chunkCtxErrs[0] != nil || eng.metadataCtxErrs[0] != nil {
+			t.Fatalf("engine cleanup did not run with live independent deadline context")
+		}
+		for _, id := range eng.rowIDs() {
+			if id[0] == 'a' {
+				t.Fatalf("deleted dataset row survived when storage failed: %v", eng.rowIDs())
+			}
+		}
+	})
 }

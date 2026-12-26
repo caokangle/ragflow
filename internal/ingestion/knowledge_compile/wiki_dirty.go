@@ -110,16 +110,13 @@ func markWikiDocumentDirty(ctx context.Context, tenantID, datasetID, documentID 
 	// behind this mark has to be stored here or the version it writes names
 	// nobody.
 	actor := permission.UserIDFromContext(ctx)
-	checkKB := db.WithContext(ctx).Migrator().HasTable(&entity.Knowledgebase{})
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if checkKB {
-			exists, existsErr := knowledgebaseExists(tx, datasetID, true)
-			if existsErr != nil {
-				return existsErr
-			}
-			if !exists {
-				return nil
-			}
+		exists, existsErr := knowledgebaseExists(tx, datasetID, true)
+		if existsErr != nil {
+			return existsErr
+		}
+		if !exists {
+			return nil
 		}
 		row := entity.WikiDocumentDirty{DocumentID: documentID}
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("document_id = ?", documentID).First(&row).Error
@@ -165,7 +162,6 @@ func markWikiDocumentDirty(ctx context.Context, tenantID, datasetID, documentID 
 }
 
 func runWikiDirtyWorker(ctx context.Context, db *gorm.DB, owner string) {
-	checkKB := db.WithContext(ctx).Migrator().HasTable(&entity.Knowledgebase{})
 	ticker := time.NewTicker(wikiDirtyPoll)
 	defer ticker.Stop()
 	for {
@@ -174,7 +170,7 @@ func runWikiDirtyWorker(ctx context.Context, db *gorm.DB, owner string) {
 			return
 		case <-ticker.C:
 			for {
-				row, ok, err := claimWikiDirtyWithKBCheck(ctx, db, owner, checkKB)
+				row, ok, err := claimWikiDirty(ctx, db, owner)
 				if err != nil {
 					common.Warn("wiki dirty worker: claim failed", zap.Error(err))
 					break
@@ -195,11 +191,6 @@ func runWikiDirtyWorker(ctx context.Context, db *gorm.DB, owner string) {
 // regenerate pages and publish events against a dataset whose content is being
 // rewritten. The rows keep pending and are picked up once the lease is gone.
 func claimWikiDirty(ctx context.Context, db *gorm.DB, owner string) (entity.WikiDocumentDirty, bool, error) {
-	checkKB := db.WithContext(ctx).Migrator().HasTable(&entity.Knowledgebase{})
-	return claimWikiDirtyWithKBCheck(ctx, db, owner, checkKB)
-}
-
-func claimWikiDirtyWithKBCheck(ctx context.Context, db *gorm.DB, owner string, checkKB bool) (entity.WikiDocumentDirty, bool, error) {
 	var claimed entity.WikiDocumentDirty
 	var orphaned bool
 	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -217,15 +208,13 @@ func claimWikiDirtyWithKBCheck(ctx context.Context, db *gorm.DB, owner string, c
 		if err := query.First(&claimed).Error; err != nil {
 			return err
 		}
-		if checkKB {
-			exists, existsErr := knowledgebaseExists(tx, claimed.DatasetID, false)
-			if existsErr != nil {
-				return existsErr
-			}
-			if !exists {
-				orphaned = true
-				return tx.Where("dataset_id = ?", claimed.DatasetID).Delete(&entity.WikiDocumentDirty{}).Error
-			}
+		exists, existsErr := knowledgebaseExists(tx, claimed.DatasetID, false)
+		if existsErr != nil {
+			return existsErr
+		}
+		if !exists {
+			orphaned = true
+			return tx.Where("dataset_id = ?", claimed.DatasetID).Delete(&entity.WikiDocumentDirty{}).Error
 		}
 		expires := now.Add(wikiDirtyLease)
 		return tx.Model(&entity.WikiDocumentDirty{}).Where("document_id = ? AND revision = ?", claimed.DocumentID, claimed.Revision).

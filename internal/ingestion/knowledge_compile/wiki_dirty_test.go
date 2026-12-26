@@ -14,17 +14,29 @@ import (
 	"ragflow/internal/permission"
 )
 
-func TestMarkWikiDocumentDirtyDebouncesAndMergesChunks(t *testing.T) {
+func openWikiDirtyTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
 	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(&entity.WikiDocumentDirty{}); err != nil {
-		t.Fatalf("migrate dirty table: %v", err)
+	if err := db.AutoMigrate(&entity.Knowledgebase{}, &entity.WikiDocumentDirty{}); err != nil {
+		t.Fatalf("migrate dirty tables: %v", err)
+	}
+	if err := db.Exec(
+		"INSERT INTO knowledgebase (id, tenant_id, name, embd_id, permission, created_by, parser_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		"dataset", "tenant", "Dataset", "embd", "me", "tenant", "general",
+	).Error; err != nil {
+		t.Fatalf("seed knowledgebase: %v", err)
 	}
 	previousDB := dao.DB
 	dao.DB = db
 	t.Cleanup(func() { dao.DB = previousDB })
+	return db
+}
+
+func TestMarkWikiDocumentDirtyDebouncesAndMergesChunks(t *testing.T) {
+	db := openWikiDirtyTestDB(t)
 
 	if err := MarkWikiDocumentDirty(t.Context(), "tenant", "dataset", "document", []string{"chunk-b", "chunk-a"}, 0); err != nil {
 		t.Fatalf("first dirty mark: %v", err)
@@ -57,16 +69,7 @@ func TestMarkWikiDocumentDirtyDebouncesAndMergesChunks(t *testing.T) {
 }
 
 func TestWikiDirtyRevisionPreventsDroppingConcurrentMutation(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	if err := db.AutoMigrate(&entity.WikiDocumentDirty{}); err != nil {
-		t.Fatalf("migrate dirty table: %v", err)
-	}
-	previousDB := dao.DB
-	dao.DB = db
-	t.Cleanup(func() { dao.DB = previousDB })
+	db := openWikiDirtyTestDB(t)
 
 	if err := MarkWikiDocumentDirty(t.Context(), "tenant", "dataset", "document", []string{"chunk-a"}, 0); err != nil {
 		t.Fatalf("dirty mark: %v", err)
@@ -105,16 +108,7 @@ func TestWikiDirtyRevisionPreventsDroppingConcurrentMutation(t *testing.T) {
 // there is no burst to merge and the worker may pick the row up immediately. The
 // debounced entry keeps its twenty-second window.
 func TestMarkWikiDocumentDirtyNowSkipsTheDebounce(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	if err := db.AutoMigrate(&entity.WikiDocumentDirty{}); err != nil {
-		t.Fatalf("migrate dirty table: %v", err)
-	}
-	previousDB := dao.DB
-	dao.DB = db
-	t.Cleanup(func() { dao.DB = previousDB })
+	db := openWikiDirtyTestDB(t)
 
 	if err := MarkWikiDocumentDirtyNow(t.Context(), "tenant", "dataset", "document", []string{"chunk-a"}, 7); err != nil {
 		t.Fatalf("immediate dirty mark: %v", err)
@@ -137,16 +131,7 @@ func TestMarkWikiDocumentDirtyNowSkipsTheDebounce(t *testing.T) {
 // names nobody. A mark with no user behind it (a restore, a sweep) must not
 // erase the person whose edit is still the reason the pages exist.
 func TestWikiDirtyKeepsTheUserBehindTheRegeneration(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	if err := db.AutoMigrate(&entity.WikiDocumentDirty{}); err != nil {
-		t.Fatalf("migrate dirty table: %v", err)
-	}
-	previousDB := dao.DB
-	dao.DB = db
-	t.Cleanup(func() { dao.DB = previousDB })
+	db := openWikiDirtyTestDB(t)
 
 	userCtx := permission.WithIdentity(t.Context(), "user-1", "tenant")
 	if err := MarkWikiDocumentDirty(userCtx, "tenant", "dataset", "document", []string{"chunk-a"}, 0); err != nil {

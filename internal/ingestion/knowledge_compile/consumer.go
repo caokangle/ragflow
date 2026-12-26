@@ -25,14 +25,12 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"ragflow/internal/common"
 	"ragflow/internal/dao"
 	"ragflow/internal/engine"
 	enginetypes "ragflow/internal/engine/types"
-	"ragflow/internal/entity"
 	kccommon "ragflow/internal/ingestion/component/knowledge_compiler/common"
 	"ragflow/internal/service/nav"
 
@@ -85,8 +83,7 @@ type Consumer struct {
 	// assembled without WithStorage has a nil db and its storage paths no-op,
 	// which decouples the consumer from Provision's call ordering and from the
 	// package-level kcDB global.
-	db         *gorm.DB
-	hasKBTable atomic.Bool
+	db *gorm.DB
 
 	// docEngine is the injected doc engine (wired by WithStorage). It is kept on
 	// the Consumer (mirroring db) so the assembly point can assert the exact
@@ -298,6 +295,7 @@ func (c *Consumer) processClaim(ctx context.Context, cr ClaimResult) {
 		if alive, err := c.datasetExists(context.WithoutCancel(ctx), datasetID); err == nil && !alive {
 			common.Info("knowledge_compile: dataset deleted during batch (heartbeat lost), aborting",
 				zap.String("dataset_id", datasetID))
+			c.finalizeDeletedDatasetLog(ctx, datasetID, cr.Token, logTaskTypes)
 			return
 		}
 		if err := c.finishDatasetCompileLog(context.WithoutCancel(ctx), cr.Token, logTaskTypes, common.STOPPED, "Knowledge compilation lease was lost and will be retried", -1); err != nil {
@@ -317,6 +315,7 @@ func (c *Consumer) processClaim(ctx context.Context, cr ClaimResult) {
 			if errors.Is(batchErr, errDatasetDeleted) {
 				common.Info("knowledge_compile: dataset deleted during batch, aborting without ack",
 					zap.String("dataset_id", datasetID))
+				c.finalizeDeletedDatasetLog(ctx, datasetID, cr.Token, logTaskTypes)
 			}
 			return
 		}
@@ -338,6 +337,7 @@ func (c *Consumer) processClaim(ctx context.Context, cr ClaimResult) {
 		if errors.Is(err, errDatasetDeleted) || errors.Is(err, gorm.ErrRecordNotFound) {
 			common.Info("knowledge_compile: dataset deleted before ack, dropping batch",
 				zap.String("dataset_id", datasetID))
+			c.finalizeDeletedDatasetLog(ctx, datasetID, cr.Token, logTaskTypes)
 			return
 		}
 		common.Warn("knowledge_compile: ack failed",
@@ -375,46 +375,117 @@ func (c *Consumer) reportProgress(ctx context.Context, tenant, datasetID, token 
 
 var errClaimSuperseded = errors.New("knowledge_compile: claim superseded by rewrite")
 
+const (
+	writeFencePostCheckTimeout = 10 * time.Second
+	deletedDatasetPurgeTimeout = 30 * time.Second
+)
+
+func (c *Consumer) finalizeDeletedDatasetLog(ctx context.Context, datasetID, token string, taskTypes []string) {
+	if err := c.finishDatasetCompileLog(context.WithoutCancel(ctx), token, taskTypes, common.STOPPED, "Knowledge compilation stopped because dataset was deleted", -1); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		common.Warn("knowledge_compile: failed to finalize deleted dataset ingestion log",
+			zap.String("dataset_id", datasetID), zap.Error(err))
+	}
+}
+
 func (c *Consumer) datasetExists(ctx context.Context, datasetID string) (bool, error) {
 	if c.db == nil || strings.TrimSpace(datasetID) == "" {
 		return true, nil
 	}
-	if !c.hasKBTable.Load() {
-		if !c.db.WithContext(ctx).Migrator().HasTable(&entity.Knowledgebase{}) {
-			return true, nil
-		}
-		c.hasKBTable.Store(true)
-	}
 	return knowledgebaseExists(c.db.WithContext(ctx), datasetID, false)
 }
 
-// withWriteLock runs a destructive side effect fn under the scheduler's
-// per-dataset write/rebuild lock, verifying both the claim token and dataset
-// existence inside the lock immediately before fn. This closes the TOCTOU gap
-// between cancellation/deletion and a writer side effect: a cancelled worker or
-// one targeting a deleted dataset cannot write to the engine after a rebuild or
-// DeleteDatasetTx clears storage.
-func (c *Consumer) withWriteLock(ctx context.Context, kb, token string, fn func() error) error {
+func (c *Consumer) resolveDocEngine() engine.DocEngine {
+	if c.docEngine != nil {
+		return c.docEngine
+	}
+	if ew, ok := c.writer.(engineWriter); ok && ew.eng != nil {
+		return ew.eng
+	}
+	if cs, ok := c.contributions.(*engineWikiContributionStore); ok && cs != nil && cs.engine != nil {
+		return cs.engine
+	}
+	return nil
+}
+
+func (c *Consumer) purgeDeletedDatasetEngineData(ctx context.Context, tenant, kb string) {
+	eng := c.resolveDocEngine()
+	if eng == nil {
+		return
+	}
+	if strings.TrimSpace(kb) == "" || strings.TrimSpace(tenant) == "" {
+		common.Error("knowledge_compile: deleted dataset engine purge skipped: empty dataset or tenant id",
+			nil, zap.String("dataset_id", kb), zap.String("tenant_id", tenant))
+		return
+	}
+	purgeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deletedDatasetPurgeTimeout)
+	defer cancel()
+	indexName := fmt.Sprintf("ragflow_%s", tenant)
+	if _, err := eng.DeleteChunks(purgeCtx, map[string]interface{}{"kb_id": kb}, indexName, kb); err != nil {
+		common.Warn("knowledge_compile: failed to purge ghost engine chunks for deleted dataset",
+			zap.String("dataset_id", kb), zap.String("index", indexName), zap.Error(err))
+		return
+	}
+	common.Info("knowledge_compile: purged ghost engine chunks for deleted dataset",
+		zap.String("dataset_id", kb), zap.String("index", indexName))
+}
+
+// verifyWriteFence checks the claim token and dataset liveness inside a short,
+// DB-only scheduler lock transaction and releases the transaction immediately
+// before any remote engine or LLM I/O executes.
+func (c *Consumer) verifyWriteFence(ctx context.Context, kb, token string) error {
 	ms, ok := c.scheduler.(*mysqlScheduler)
 	sqlLocked := ok && ms != nil && ms.db != nil
-	return c.scheduler.WithDatasetLock(ctx, kb, func(currentToken string) error {
+	if err := c.scheduler.WithDatasetLock(ctx, kb, func(currentToken string) error {
 		if currentToken != token {
 			return errClaimSuperseded
 		}
-		// *mysqlScheduler.WithDatasetLock already verified knowledgebase on its
-		// own transaction; only non-SQL schedulers query c.db here so we never
-		// acquire a second connection while the lock transaction is open.
-		if !sqlLocked {
-			alive, err := c.datasetExists(ctx, kb)
-			if err != nil {
-				return err
-			}
-			if !alive {
-				return errDatasetDeleted
-			}
+		return nil
+	}); err != nil {
+		return err
+	}
+	// *mysqlScheduler.WithDatasetLock already verified knowledgebase on its
+	// own transaction; only non-SQL/wrapped schedulers check c.db here after
+	// the lock transaction has closed so we never hold nested DB connections.
+	if !sqlLocked {
+		alive, err := c.datasetExists(ctx, kb)
+		if err != nil {
+			return err
 		}
-		return fn()
-	})
+		if !alive {
+			return errDatasetDeleted
+		}
+	}
+	return nil
+}
+
+// runGuardedWrite runs a remote engine/nav write fn OUTSIDE any database
+// transaction or row lock using a two-phase short-transaction fence:
+//  1. Pre-write short DB fence confirms the dataset is live and the claim token
+//     still matches, then immediately releases the DB lock.
+//  2. fn executes completely outside any DB transaction/lock (0 ms DB lock held
+//     during ES HTTP or LLM calls).
+//  3. Post-write short DB fence re-checks dataset liveness and claim ownership;
+//     if the dataset was deleted during fn (errDatasetDeleted), run an exact
+//     kb_id DeleteChunks sweep outside the DB transaction to erase any rows
+//     written during the delete window.
+func (c *Consumer) runGuardedWrite(ctx context.Context, tenant, kb, token string, fn func() error) error {
+	if err := c.verifyWriteFence(ctx, kb, token); err != nil {
+		return err
+	}
+	writeErr := fn()
+	postCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeFencePostCheckTimeout)
+	defer cancel()
+	if postErr := c.verifyWriteFence(postCtx, kb, token); postErr != nil {
+		if errors.Is(postErr, errDatasetDeleted) {
+			c.purgeDeletedDatasetEngineData(context.WithoutCancel(ctx), tenant, kb)
+			return errDatasetDeleted
+		}
+		if writeErr != nil {
+			return writeErr
+		}
+		return postErr
+	}
+	return writeErr
 }
 
 // RebuildDataset performs a full incremental rewrite of a KB's dataset-level
@@ -423,15 +494,12 @@ func (c *Consumer) withWriteLock(ctx context.Context, kb, token string, fn func(
 // window:
 //  1. set the rewrite pause (in-process only; clears via defer on every path);
 //  2. CancelInflight invalidates any in-flight claim before clearing storage.
-//     Each worker compares its claim token under the write lock and therefore
-//     cannot write after cancellation;
-//  3. DeleteMerged + DropWikiGraph clear the old merged + graph state INSIDE the
-//     same per-dataset row lock (WithDatasetLock). This is what actually closes
-//     the TOCTOU gap: the generation check + write of every worker run under this
-//     lock, so the rebuild's clear either runs after any in-flight worker write
-//     has finished (it is later removed by the clear) or after a stale worker has
-//     self-dropped — a worker can never repopulate cleared state with old results
-//     because it cannot hold the lock concurrently with the clear;
+//     Each worker verifies its claim token via verifyWriteFence before and
+//     after each unlocked engine write and aborts on supersession;
+//  3. Verify dataset liveness via a short DB fence (WithDatasetLock), release
+//     the DB transaction, then clear old merged + graph + contribution state
+//     outside any DB lock (and re-check after, purging by exact kb_id if the
+//     dataset was deleted during the clear);
 //  4. enumerate every doc and republish;
 //  5. clear the local pause.
 //
@@ -468,29 +536,32 @@ func (c *Consumer) RebuildDataset(ctx context.Context, tenant, kb, mode string) 
 		return fmt.Errorf("knowledge_compile: rebuild cancel inflight: %w", err)
 	}
 
-	// 3. clear old merged + graph state (structural filter is the source of
-	// truth; no per-doc rows are touched) under the per-dataset row lock. This
-	// guarantees mutual exclusion with every worker's destructive write (which
-	// runs under the same lock via withWriteLock): the clear either waits for an
-	// in-flight worker write to finish (then removes its old-generation result)
-	// or runs after stale workers have self-dropped. A worker cannot hold the
-	// lock while the clear runs, so it can never repopulate cleared state with
-	// old results.
-	if err := c.scheduler.WithDatasetLock(ctx, kb, func(_ string) error {
-		// B4/B1b: a full rebuild clears EVERY variant the consumer manages
-		// (wiki merged rows, structure scope_kwd="dataset" rows, and the nav
-		// tree rows) via the fixed full-set clean (empty variants), not just the
-		// wiki rows that DeleteMerged removes — otherwise removed-template ghost
-		// rows survive. DropWikiGraph additionally sweeps the legacy wiki graph.
-		if derr := c.writer.DeleteMergedForVariant(ctx, tenant, kb, nil); derr != nil {
-			return derr
+	// 3. Verify the dataset is live with a short DB fence, release the DB
+	// transaction, then clear old merged + graph + contribution state outside
+	// any DB lock so remote ES calls never hold MySQL locks.
+	if err := c.scheduler.WithDatasetLock(ctx, kb, func(_ string) error { return nil }); err != nil {
+		return fmt.Errorf("knowledge_compile: rebuild verify dataset lock: %w", err)
+	}
+	// B4/B1b: a full rebuild clears EVERY variant the consumer manages
+	// (wiki merged rows, structure scope_kwd="dataset" rows, and the nav
+	// tree rows) via the fixed full-set clean (empty variants), not just the
+	// wiki rows that DeleteMerged removes — otherwise removed-template ghost
+	// rows survive. DropWikiGraph additionally sweeps the legacy wiki graph.
+	if derr := c.writer.DeleteMergedForVariant(ctx, tenant, kb, nil); derr != nil {
+		return fmt.Errorf("knowledge_compile: rebuild clear all variants + graph: %w", derr)
+	}
+	if derr := c.writer.DropWikiGraph(ctx, tenant, kb); derr != nil {
+		return fmt.Errorf("knowledge_compile: rebuild clear all variants + graph: %w", derr)
+	}
+	if derr := c.contributions.ClearDataset(ctx, tenant, kb); derr != nil {
+		return fmt.Errorf("knowledge_compile: rebuild clear all variants + graph: %w", derr)
+	}
+	if err := c.scheduler.WithDatasetLock(ctx, kb, func(_ string) error { return nil }); err != nil {
+		if errors.Is(err, errDatasetDeleted) {
+			c.purgeDeletedDatasetEngineData(context.WithoutCancel(ctx), tenant, kb)
+			return errDatasetDeleted
 		}
-		if derr := c.writer.DropWikiGraph(ctx, tenant, kb); derr != nil {
-			return derr
-		}
-		return c.contributions.ClearDataset(ctx, tenant, kb)
-	}); err != nil {
-		return fmt.Errorf("knowledge_compile: rebuild clear all variants + graph: %w", err)
+		return fmt.Errorf("knowledge_compile: rebuild post-clear verify: %w", err)
 	}
 
 	// 4. enumerate every doc and republish. Per B1, the republished events must
@@ -819,56 +890,50 @@ func (c *Consumer) processBatch(ctx context.Context, tenant, kb, token string, e
 	// and an emptied product is removed exactly once.
 	if len(deleted) > 0 || len(disabled) > 0 {
 		delIDs := retractedDocIDs
-		// Each destructive write runs under the scheduler's per-dataset
-		// write/rebuild lock with the generation check performed INSIDE the lock,
-		// so a rewrite can neither land between the check and the write nor
-		// interleave with the write itself (it must wait for this lock). This
-		// closes the TOCTOU window where a worker past its fence could repopulate
-		// storage the rebuild just cleared.
+		// Each remote engine write uses a short pre/post DB fence (never holding
+		// a DB transaction or row lock during ES I/O) and purges by exact kb_id
+		// if the dataset is deleted mid-write.
 		if len(deleted) > 0 {
-			if err := c.withWriteLock(ctx, kb, token, func() error {
+			if err := c.runGuardedWrite(ctx, tenant, kb, token, func() error {
 				return c.writer.DeleteDocLevelForDocs(ctx, tenant, kb, deleted)
 			}); err != nil {
-				if errors.Is(err, errClaimSuperseded) {
-					common.Info("knowledge_compile: batch stale before delete, aborting (rewrite barrier)",
+				if errors.Is(err, errClaimSuperseded) || errors.Is(err, errDatasetDeleted) {
+					common.Info("knowledge_compile: batch stale or dataset deleted before delete, aborting",
 						zap.String("dataset_id", kb))
 				}
 				return err
 			}
 		}
-		// The second destructive call is its own locked section: a rewrite can
-		// land between the two, in which case the stale batch must not apply its
-		// second side effect under the new generation.
-		if err := c.withWriteLock(ctx, kb, token, func() error {
+		if err := c.runGuardedWrite(ctx, tenant, kb, token, func() error {
 			return c.writer.StripMergedSources(ctx, tenant, kb, delIDs)
 		}); err != nil {
-			if errors.Is(err, errClaimSuperseded) {
-				common.Info("knowledge_compile: batch stale before strip, aborting (rewrite barrier)",
+			if errors.Is(err, errClaimSuperseded) || errors.Is(err, errDatasetDeleted) {
+				common.Info("knowledge_compile: batch stale or dataset deleted before strip, aborting",
 					zap.String("dataset_id", kb))
 			}
 			return err
 		}
 		// G3: structure ghost cleanup — remove structure dataset rows whose only
-		// source docs were just deleted. Also a locked destructive write.
-		if err := c.withWriteLock(ctx, kb, token, func() error {
+		// source docs were just deleted.
+		if err := c.runGuardedWrite(ctx, tenant, kb, token, func() error {
 			return c.writer.DeleteStructureForDocs(ctx, tenant, kb, delIDs)
 		}); err != nil {
-			if errors.Is(err, errClaimSuperseded) {
-				common.Info("knowledge_compile: batch stale before structure ghost cleanup, aborting (rewrite barrier)",
+			if errors.Is(err, errClaimSuperseded) || errors.Is(err, errDatasetDeleted) {
+				common.Info("knowledge_compile: batch stale or dataset deleted before structure ghost cleanup, aborting",
 					zap.String("dataset_id", kb))
 			}
 			return err
 		}
 		if err := c.removeNavLocked(ctx, tenant, kb, token, delIDs); err != nil {
-			if errors.Is(err, errClaimSuperseded) {
-				common.Info("knowledge_compile: batch stale before navigation removal, aborting (rewrite barrier)",
+			if errors.Is(err, errClaimSuperseded) || errors.Is(err, errDatasetDeleted) {
+				common.Info("knowledge_compile: batch stale or dataset deleted before navigation removal, aborting",
 					zap.String("dataset_id", kb))
 			}
 			return err
 		}
 	}
 	if len(completed) == 0 && len(wikiDiff.affectedKeys) == 0 {
-		if err := c.withWriteLock(ctx, kb, token, func() error {
+		if err := c.runGuardedWrite(ctx, tenant, kb, token, func() error {
 			return c.commitWikiContributions(ctx, tenant, kb, wikiDiff.currentByDoc, retractedDocIDs)
 		}); err != nil {
 			if errors.Is(err, errClaimSuperseded) || errors.Is(err, errDatasetDeleted) {
@@ -960,15 +1025,13 @@ func (c *Consumer) processBatch(ctx context.Context, tenant, kb, token string, e
 		}
 	}
 
-	// G1+G2: dataset-level structure merge and build-time stamp, both under the
-	// claim-fenced write lock (B7 applies to structure writes too): a worker
-	// invalidated by CancelInflight must not write structure rows after a rebuild
-	// has cleared them.
-	if err := c.withWriteLock(ctx, kb, token, func() error {
+	// G1+G2: dataset-level structure merge and build-time stamp, guarded by the
+	// short pre/post DB write fence (no DB lock held during ES writes).
+	if err := c.runGuardedWrite(ctx, tenant, kb, token, func() error {
 		return c.mergeStructureDataset(ctx, tenant, kb, incoming)
 	}); err != nil {
-		if errors.Is(err, errClaimSuperseded) {
-			common.Info("knowledge_compile: batch stale before structure merge, aborting (rewrite barrier)",
+		if errors.Is(err, errClaimSuperseded) || errors.Is(err, errDatasetDeleted) {
+			common.Info("knowledge_compile: batch stale or dataset deleted before structure merge, aborting",
 				zap.String("dataset_id", kb))
 		}
 		return err
@@ -1247,7 +1310,7 @@ func (c *Consumer) processBatch(ctx context.Context, tenant, kb, token string, e
 	mergedFinal, staleTopicIDs := mergeTopicProducts(tenant, kb, mergedFinal)
 	mergedFinal = refreshWikiProductVectors(ctx, tenant, mergedFinal)
 	c.reportProgress(ctx, tenant, kb, token, taskTypes, 0.90, "writing_products", fmt.Sprintf("Writing %d merged products", len(mergedFinal)))
-	if err := c.withWriteLock(ctx, kb, token, func() error {
+	if err := c.runGuardedWrite(ctx, tenant, kb, token, func() error {
 		if err := c.writer.WriteMerged(ctx, tenant, kb, mergedFinal); err != nil {
 			return err
 		}
@@ -1262,8 +1325,8 @@ func (c *Consumer) processBatch(ctx context.Context, tenant, kb, token string, e
 		}
 		return deleter.DeleteMergedWikiPages(ctx, tenant, kb, staleTopicIDs)
 	}); err != nil {
-		if errors.Is(err, errClaimSuperseded) {
-			common.Info("knowledge_compile: batch stale before write, aborting (rewrite barrier)",
+		if errors.Is(err, errClaimSuperseded) || errors.Is(err, errDatasetDeleted) {
+			common.Info("knowledge_compile: batch stale or dataset deleted before write, aborting",
 				zap.String("dataset_id", kb))
 		}
 		return err
@@ -1275,10 +1338,9 @@ func (c *Consumer) processBatch(ctx context.Context, tenant, kb, token string, e
 	// when the current batch only prunes (deletes) wiki pages, and even for a
 	// non-wiki batch where the dataset already has no wiki pages (ProjectWikiGraph
 	// then just drops any stale graph rows). The graph is reconstructible, so the
-	// cost of an occasional no-op reprojection is accepted. It is also a locked
-	// destructive side effect for the same TOCTOU reasons as WriteMerged.
+	// cost of an occasional no-op reprojection is accepted.
 	c.reportProgress(ctx, tenant, kb, token, taskTypes, 0.97, "projecting_graph", "Projecting the knowledge graph")
-	if err := c.withWriteLock(ctx, kb, token, func() error {
+	if err := c.runGuardedWrite(ctx, tenant, kb, token, func() error {
 		return c.writer.ProjectWikiGraph(ctx, tenant, kb)
 	}); err != nil {
 		if errors.Is(err, errClaimSuperseded) || errors.Is(err, errDatasetDeleted) {
@@ -1287,7 +1349,7 @@ func (c *Consumer) processBatch(ctx context.Context, tenant, kb, token string, e
 		}
 		return err
 	}
-	if err := c.withWriteLock(ctx, kb, token, func() error {
+	if err := c.runGuardedWrite(ctx, tenant, kb, token, func() error {
 		return c.commitWikiContributions(ctx, tenant, kb, wikiDiff.currentByDoc, retractedDocIDs)
 	}); err != nil {
 		if errors.Is(err, errClaimSuperseded) || errors.Is(err, errDatasetDeleted) {
@@ -1547,7 +1609,7 @@ func (c *Consumer) deleteMissingScopedWikiPages(ctx context.Context, tenant, kb,
 	for _, page := range deletedPagesByKey {
 		deletedPages = append(deletedPages, page)
 	}
-	if err := c.withWriteLock(ctx, kb, token, func() error {
+	if err := c.runGuardedWrite(ctx, tenant, kb, token, func() error {
 		if len(ids) > 0 {
 			if err := deleter.DeleteMergedWikiPages(ctx, tenant, kb, ids); err != nil {
 				return err
@@ -2000,11 +2062,10 @@ func structureProductDescription(content string) string {
 }
 
 // upsertNavLocked places the batch's Tree/PageIndex summaries into the dataset
-// navigation tree under the per-dataset write/rebuild lock, with the claim-token
-// check inside the lock (B7: nav writes are claim-fenced like any other
-// destructive write so a stale worker cannot repopulate a rebuilt tree).
+// navigation tree guarded by the short pre/post DB write fence (no DB lock held
+// during nav ES/LLM I/O).
 func (c *Consumer) upsertNavLocked(ctx context.Context, tenant, kb, token string, ns nav.NavService, inputs []nav.UpsertDocInput) error {
-	return c.withWriteLock(ctx, kb, token, func() error {
+	return c.runGuardedWrite(ctx, tenant, kb, token, func() error {
 		for i := range inputs {
 			// The minimal-loop NavService.UpsertDoc is idempotent by summary; a
 			// failure here aborts the batch so the claim is not acked and the
@@ -2018,9 +2079,9 @@ func (c *Consumer) upsertNavLocked(ctx context.Context, tenant, kb, token string
 }
 
 // removeNavLocked removes the retracted documents from the dataset navigation
-// tree under the same claim-fenced write lock used by navigation upserts. The
-// document-level tree/structure products remain in storage for a later enable;
-// only their dataset-level navigation projections are removed here.
+// tree guarded by the short pre/post DB write fence. The document-level
+// tree/structure products remain in storage for a later enable; only their
+// dataset-level navigation projections are removed here.
 func (c *Consumer) removeNavLocked(ctx context.Context, tenant, kb, token string, docIDs []string) error {
 	if len(docIDs) == 0 {
 		return nil
@@ -2029,7 +2090,7 @@ func (c *Consumer) removeNavLocked(ctx context.Context, tenant, kb, token string
 	if ns == nil {
 		return fmt.Errorf("knowledge_compile: nav service unavailable while removing documents")
 	}
-	return c.withWriteLock(ctx, kb, token, func() error {
+	return c.runGuardedWrite(ctx, tenant, kb, token, func() error {
 		for _, docID := range docIDs {
 			if err := ns.RemoveDoc(ctx, tenant, kb, docID); err != nil {
 				return fmt.Errorf("knowledge_compile: nav remove %s: %w", docID, err)

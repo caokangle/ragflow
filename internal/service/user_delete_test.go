@@ -472,3 +472,99 @@ func TestDeleteUserRemovesKnowledgeCompileQueuesAndOrphans(t *testing.T) {
 		}
 	}
 }
+
+// TestDeleteUserFollowsGlobalKnowledgeCompileLockOrder pins that user deletion
+// deletes knowledgebase -> knowledge_compile_docs -> inflight/backlog/wiki_document_dirty
+// for both owned datasets and orphaned tenant compile rows, matching scheduler
+// Publish/Claim/Ack and DeleteDatasetTx so concurrent MySQL transactions cannot
+// form a deadlock cycle.
+func TestDeleteUserFollowsGlobalKnowledgeCompileLockOrder(t *testing.T) {
+	db := setupUserDeletionDB(t)
+	insert := func(query string, args ...interface{}) {
+		t.Helper()
+		if err := db.Exec(query, args...).Error; err != nil {
+			t.Fatalf("insert fixture: %v", err)
+		}
+	}
+	insert("INSERT INTO user (id, email, nickname, is_active, is_authenticated, is_anonymous) VALUES (?, ?, ?, ?, ?, ?)", "user-1", "user@example.com", "User", "0", "1", "0")
+	insert("INSERT INTO tenant (id, parser_ids) VALUES (?, ?)", "user-1", "general")
+	insert("INSERT INTO user_tenant (id, user_id, tenant_id, role, invited_by) VALUES (?, ?, ?, ?, ?)", "owner", "user-1", "user-1", "owner", "user-1")
+	insert("INSERT INTO knowledgebase (id, tenant_id, name, embd_id, permission, created_by, parser_id) VALUES (?, ?, ?, ?, ?, ?, ?)", "own-kb", "user-1", "Own", "embd", "me", "user-1", "general")
+	insert("INSERT INTO document (id, kb_id, name, parser_id, parser_config, type, created_by, suffix, location) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", "own-doc", "own-kb", "Own Doc", "general", "{}", "pdf", "user-1", "pdf", "own.pdf")
+
+	for _, item := range []struct{ kbID, docID string }{
+		{"own-kb", "own-doc"},
+		{"orphan-kb", "orphan-doc"},
+	} {
+		if err := db.Create(&entity.KnowledgeCompileDataset{
+			DatasetID: item.kbID,
+			TenantID:  "user-1",
+			State:     entity.DatasetStateRunning,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&entity.KnowledgeCompileInflight{
+			KnowledgeCompileEntry: entity.KnowledgeCompileEntry{
+				DatasetID: item.kbID, DocID: item.docID, QueuePosition: 1, EventType: "doc_completed",
+			},
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&entity.KnowledgeCompileBacklog{
+			KnowledgeCompileEntry: entity.KnowledgeCompileEntry{
+				DatasetID: item.kbID, DocID: item.docID, QueuePosition: 1, EventType: "doc_completed",
+			},
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&entity.WikiDocumentDirty{
+			DocumentID:       item.docID,
+			DatasetID:        item.kbID,
+			TenantID:         "user-1",
+			Revision:         1,
+			AffectedChunkIDs: `["c1"]`,
+			State:            entity.WikiDirtyStatePending,
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var deleteOrder []string
+	if err := db.Callback().Delete().Before("gorm:delete").Register("record_user_delete_lock_order", func(tx *gorm.DB) {
+		switch tx.Statement.Table {
+		case "knowledgebase",
+			"knowledge_compile_docs",
+			"knowledge_compile_docs_inflight",
+			"knowledge_compile_docs_backlog",
+			"wiki_document_dirty":
+			deleteOrder = append(deleteOrder, tx.Statement.Table)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Callback().Delete().Remove("record_user_delete_lock_order") })
+
+	svc := UserDeletionService{engine: &deletionEngine{}, storage: &deletionStorage{}}
+	if _, _, err := svc.DeleteTx(t.Context(), dao.DB, &entity.User{ID: "user-1", Email: "user@example.com"}); err != nil {
+		t.Fatalf("DeleteTx: %v", err)
+	}
+
+	// Expected sequence:
+	// 1) Dataset delete phase: knowledgebase -> knowledge_compile_docs -> inflight -> backlog -> wiki_document_dirty (by doc, by kb)
+	// 2) Tenant orphan phase: knowledge_compile_docs -> inflight -> backlog -> wiki_document_dirty
+	want := []string{
+		"knowledgebase",
+		"knowledge_compile_docs",
+		"knowledge_compile_docs_inflight",
+		"knowledge_compile_docs_backlog",
+		"wiki_document_dirty",
+		"wiki_document_dirty",
+		"knowledge_compile_docs",
+		"knowledge_compile_docs_inflight",
+		"knowledge_compile_docs_backlog",
+		"wiki_document_dirty",
+	}
+	if !slices.Equal(deleteOrder, want) {
+		t.Fatalf("delete lock order = %v, want %v", deleteOrder, want)
+	}
+}

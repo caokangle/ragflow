@@ -61,9 +61,15 @@ func openLeaseTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(&entity.KnowledgeCompileDataset{}, &entity.KnowledgeCompileBacklog{},
+	if err := db.AutoMigrate(&entity.Knowledgebase{}, &entity.KnowledgeCompileDataset{}, &entity.KnowledgeCompileBacklog{},
 		&entity.KnowledgeCompileInflight{}); err != nil {
 		t.Fatalf("migrate the compile tables: %v", err)
+	}
+	if err := db.Exec(
+		"INSERT INTO knowledgebase (id, tenant_id, name, embd_id, permission, created_by, parser_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		"ds-1", "tenant", "Dataset", "embd", "me", "tenant", "general",
+	).Error; err != nil {
+		t.Fatalf("seed knowledgebase: %v", err)
 	}
 	previousDB := dao.DB
 	dao.DB = db

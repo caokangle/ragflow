@@ -34,7 +34,14 @@ func TestMySQLSchedulerQueues_Integration(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { pool.Close() })
-	models := []interface{}{&entity.KnowledgeCompileDataset{}, &entity.KnowledgeCompileBacklog{}, &entity.KnowledgeCompileInflight{}}
+	models := []interface{}{
+		&entity.Knowledgebase{},
+		&entity.Document{},
+		&entity.KnowledgeCompileDataset{},
+		&entity.KnowledgeCompileBacklog{},
+		&entity.KnowledgeCompileInflight{},
+		&entity.WikiDocumentDirty{},
+	}
 	for _, model := range models {
 		if db.Migrator().HasTable(model) {
 			t.Fatalf("%T already exists; this test requires an empty database", model)
@@ -51,6 +58,22 @@ func TestMySQLSchedulerQueues_Integration(t *testing.T) {
 	if err := db.AutoMigrate(models...); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.Exec(
+		"INSERT INTO knowledgebase (id, tenant_id, name, embd_id, permission, created_by, parser_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		"kb", "tenant", "KB", "embd", "me", "tenant", "general",
+	).Error; err != nil {
+		t.Fatal(err)
+	}
+	seedDoc := func(docID string) {
+		t.Helper()
+		if err := db.Exec(
+			"INSERT INTO document (id, kb_id, name, parser_id, parser_config, type, created_by, suffix, location) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			docID, "kb", "Doc "+docID, "general", "{}", "pdf", "tenant", "pdf", "",
+		).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedDoc("first")
 	if err := s.Publish(t.Context(), "tenant", "kb", "first", "doc_completed", []string{"wiki"}, []string{"Wiki"}); err != nil {
 		t.Fatal(err)
 	}
@@ -66,6 +89,11 @@ func TestMySQLSchedulerQueues_Integration(t *testing.T) {
 
 	const publishers = 4
 	const eventsPerPublisher = 16
+	for worker := 0; worker < publishers; worker++ {
+		for event := 0; event < eventsPerPublisher; event++ {
+			seedDoc(fmt.Sprintf("doc-%d-%d", worker, event))
+		}
+	}
 	errorsCh := make(chan error, publishers)
 	var writers sync.WaitGroup
 	for worker := 0; worker < publishers; worker++ {

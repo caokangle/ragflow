@@ -619,23 +619,23 @@ func (d *DatasetService) DeleteDatasetTx(ctx context.Context, db *gorm.DB, kb *e
 		}
 		// Lock the dataset's compile scheduling row after knowledgebase is
 		// deleted (matching the global lock order knowledgebase ->
-		// knowledge_compile_docs) so any in-flight compile write holding
-		// WithDatasetLock finishes before this transaction commits and
-		// CleanupDatasetExternal sweeps the engine.
+		// knowledge_compile_docs -> inflight/backlog/wiki_document_dirty) so any
+		// concurrent short DB write fence observes the deletion before this
+		// transaction commits and CleanupDatasetExternal sweeps the engine.
 		var compileRow entity.KnowledgeCompileDataset
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Select("dataset_id").Where("dataset_id = ?", kb.ID).
 			Take(&compileRow).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return fmt.Errorf("lock knowledge compile state for dataset %s: %w", kb.ID, err)
 		}
+		if err := tx.Where("dataset_id = ?", kb.ID).Delete(&entity.KnowledgeCompileDataset{}).Error; err != nil {
+			return fmt.Errorf("delete knowledge compile state for dataset %s: %w", kb.ID, err)
+		}
 		if err := tx.Where("dataset_id = ?", kb.ID).Delete(&entity.KnowledgeCompileInflight{}).Error; err != nil {
 			return fmt.Errorf("delete knowledge compile inflight for dataset %s: %w", kb.ID, err)
 		}
 		if err := tx.Where("dataset_id = ?", kb.ID).Delete(&entity.KnowledgeCompileBacklog{}).Error; err != nil {
 			return fmt.Errorf("delete knowledge compile backlog for dataset %s: %w", kb.ID, err)
-		}
-		if err := tx.Where("dataset_id = ?", kb.ID).Delete(&entity.KnowledgeCompileDataset{}).Error; err != nil {
-			return fmt.Errorf("delete knowledge compile state for dataset %s: %w", kb.ID, err)
 		}
 		if err := tx.Where("dataset_id = ?", kb.ID).Delete(&entity.WikiDocumentDirty{}).Error; err != nil {
 			return fmt.Errorf("delete wiki dirty state for dataset %s: %w", kb.ID, err)
@@ -658,57 +658,67 @@ func (d *DatasetService) DeleteDatasetTx(ctx context.Context, db *gorm.DB, kb *e
 	return plan, nil
 }
 
+const (
+	datasetEngineCleanupTimeout  = 5 * time.Minute
+	datasetStorageCleanupTimeout = 5 * time.Minute
+)
+
 // CleanupDatasetExternal removes the non-transactional resources of a deleted
-// dataset: storage objects and the dataset bucket, engine chunks/metadata, and
-// EE metadata states. Call this only after the handle behind plan has really
-// committed. The operation is idempotent — already-missing objects and buckets
-// are WARNed and skipped — so a caller may safely replay it. Failures are
-// logged, not returned: the DB delete is already committed and cannot be undone.
+// dataset: engine chunks/metadata, EE metadata states, and storage objects/bucket.
+// Call this only after the handle behind plan has really committed. The
+// operation is idempotent — already-missing objects and buckets are WARNed and
+// skipped — so a caller may safely replay it. Failures are logged, not
+// returned: the DB delete is already committed and cannot be undone.
 func (d *DatasetService) CleanupDatasetExternal(ctx context.Context, plan DatasetCleanupPlan) {
-	storageImpl := storage.GetStorageFactory().GetStorage()
-	if storageImpl == nil {
-		common.Error("Dataset cleanup skipped: storage not initialized", nil, zap.String("dataset", plan.DatasetName), zap.String("kb_id", plan.KBID))
-		return
-	}
 	// Cleanup runs after the DB commit. Once the rows are gone there is no
-	// retry path, so the cleanup must not be truncated by the request lifecycle:
-	// a client disconnect cancels ctx, and the API write deadline (180 s) is
-	// shorter than this budget. Detach from the request and give cleanup its own
-	// full 5-minute window, matching the post-commit pattern in document/chunk.
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
-	defer cancel()
-	for _, location := range plan.DocLocations {
-		exists, err := storageImpl.ObjectExists(cleanupCtx, plan.KBID, location)
-		if err != nil {
-			common.Error("Dataset cleanup could not check object", err, zap.String("dataset", plan.DatasetName), zap.String("kb_id", plan.KBID), zap.String("location", location))
-			continue
-		}
-		if !exists {
-			common.Warn("Dataset document object already missing", zap.String("dataset", plan.DatasetName), zap.String("kb_id", plan.KBID), zap.String("location", location))
-			continue
-		}
-		if err := storageImpl.Remove(cleanupCtx, plan.KBID, location); err != nil {
-			common.Error("Dataset cleanup could not remove object", err, zap.String("dataset", plan.DatasetName), zap.String("kb_id", plan.KBID), zap.String("location", location))
-			continue
-		}
-		common.Info("Removed dataset document object", zap.String("dataset", plan.DatasetName), zap.String("kb_id", plan.KBID), zap.String("location", location))
-	}
-	exists, err := storageImpl.BucketExistsWithError(cleanupCtx, plan.KBID)
-	if err != nil {
-		common.Error("Dataset cleanup could not check bucket", err, zap.String("dataset", plan.DatasetName), zap.String("kb_id", plan.KBID))
-	} else if !exists {
-		common.Warn("Dataset bucket already missing", zap.String("dataset", plan.DatasetName), zap.String("kb_id", plan.KBID))
-	} else if err := storageImpl.RemoveBucket(cleanupCtx, plan.KBID); err != nil {
-		common.Error("Dataset cleanup could not remove bucket", err, zap.String("dataset", plan.DatasetName), zap.String("kb_id", plan.KBID))
-	}
+	// retry path, so neither engine cleanup nor object storage cleanup may be
+	// truncated by the request lifecycle (client disconnect or the API write
+	// deadline), and an uninitialized, failing, or slow object store must never
+	// skip or starve engine cleanup. Give each phase its own detached budget.
+	baseCtx := context.WithoutCancel(ctx)
+
 	// Engine rows are owned by the dataset, not only by its document rows:
 	// dataset-scope compiled products use synthetic doc_ids, so the engine
 	// cleanup runs even when the dataset has no document left.
-	d.deleteDatasetEngineData(cleanupCtx, plan.KBID, plan.TenantID)
+	engineCtx, cancelEngine := context.WithTimeout(baseCtx, datasetEngineCleanupTimeout)
+	defer cancelEngine()
+	d.deleteDatasetEngineData(engineCtx, plan.KBID, plan.TenantID)
 	// The metadata values of the removed documents live in the document engine,
 	// which the DB transaction cannot reach: drop them once the rows that named
 	// them are committed away.
-	deleteDatasetMetadataStatesEE(cleanupCtx, plan.KBID)
+	deleteDatasetMetadataStatesEE(engineCtx, plan.KBID)
+
+	storageImpl := storage.GetStorageFactory().GetStorage()
+	if storageImpl == nil {
+		common.Error("Dataset storage cleanup skipped: storage not initialized", nil, zap.String("dataset", plan.DatasetName), zap.String("kb_id", plan.KBID))
+	} else {
+		storageCtx, cancelStorage := context.WithTimeout(baseCtx, datasetStorageCleanupTimeout)
+		defer cancelStorage()
+		for _, location := range plan.DocLocations {
+			exists, err := storageImpl.ObjectExists(storageCtx, plan.KBID, location)
+			if err != nil {
+				common.Error("Dataset cleanup could not check object", err, zap.String("dataset", plan.DatasetName), zap.String("kb_id", plan.KBID), zap.String("location", location))
+				continue
+			}
+			if !exists {
+				common.Warn("Dataset document object already missing", zap.String("dataset", plan.DatasetName), zap.String("kb_id", plan.KBID), zap.String("location", location))
+				continue
+			}
+			if err := storageImpl.Remove(storageCtx, plan.KBID, location); err != nil {
+				common.Error("Dataset cleanup could not remove object", err, zap.String("dataset", plan.DatasetName), zap.String("kb_id", plan.KBID), zap.String("location", location))
+				continue
+			}
+			common.Info("Removed dataset document object", zap.String("dataset", plan.DatasetName), zap.String("kb_id", plan.KBID), zap.String("location", location))
+		}
+		exists, err := storageImpl.BucketExistsWithError(storageCtx, plan.KBID)
+		if err != nil {
+			common.Error("Dataset cleanup could not check bucket", err, zap.String("dataset", plan.DatasetName), zap.String("kb_id", plan.KBID))
+		} else if !exists {
+			common.Warn("Dataset bucket already missing", zap.String("dataset", plan.DatasetName), zap.String("kb_id", plan.KBID))
+		} else if err := storageImpl.RemoveBucket(storageCtx, plan.KBID); err != nil {
+			common.Error("Dataset cleanup could not remove bucket", err, zap.String("dataset", plan.DatasetName), zap.String("kb_id", plan.KBID))
+		}
+	}
 	common.Info("Deleted dataset", zap.String("dataset", plan.DatasetName), zap.String("kb_id", plan.KBID))
 }
 

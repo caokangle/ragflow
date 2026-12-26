@@ -645,17 +645,12 @@ func (s *DocumentService) deleteDocRecordWithCounters(ctx context.Context, doc *
 			}
 		}
 
-		// Clear per-document debounced wiki refresh state so the background
-		// worker never recompiles a deleted document.
-		if err := tx.Where("document_id = ?", doc.ID).Delete(&entity.WikiDocumentDirty{}).Error; err != nil {
-			return fmt.Errorf("delete wiki dirty state for document %s: %w", doc.ID, err)
-		}
-
 		// Lock the dataset's compile scheduling row (following the global
-		// document -> knowledgebase -> knowledge_compile_docs lock order) and
-		// drop stale non-delete backlog events for this document while keeping
-		// doc_deleted events so the consumer can still retract this document
-		// from dataset-level merged products.
+		// document -> knowledgebase -> knowledge_compile_docs ->
+		// inflight/backlog/wiki_document_dirty lock order) and drop stale
+		// non-delete backlog events for this document while keeping doc_deleted
+		// events so the consumer can still retract this document from
+		// dataset-level merged products.
 		var compileRow entity.KnowledgeCompileDataset
 		compileRowErr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("dataset_id = ?", kbID).
@@ -667,6 +662,11 @@ func (s *DocumentService) deleteDocRecordWithCounters(ctx context.Context, doc *
 			kbID, doc.ID, string(knowledge_compile.EventTypeDeleted)).
 			Delete(&entity.KnowledgeCompileBacklog{}).Error; err != nil {
 			return fmt.Errorf("delete knowledge compile backlog for document %s: %w", doc.ID, err)
+		}
+		// Clear per-document debounced wiki refresh state so the background
+		// worker never recompiles a deleted document.
+		if err := tx.Where("document_id = ?", doc.ID).Delete(&entity.WikiDocumentDirty{}).Error; err != nil {
+			return fmt.Errorf("delete wiki dirty state for document %s: %w", doc.ID, err)
 		}
 		if compileRowErr == nil && compileRow.ClaimOwner == "" && compileRow.State == entity.DatasetStatePending {
 			var backlogCount, inflightCount int64
