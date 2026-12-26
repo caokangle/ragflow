@@ -409,7 +409,6 @@ func TestCleanupDatasetExternalIdempotent(t *testing.T) {
 		TenantID:     "tenant-1",
 		DatasetName:  "Dataset (kb-1)",
 		DocLocations: []string{"tracked"},
-		DocIDs:       []string{"doc-1"},
 	}
 	svc.CleanupDatasetExternal(t.Context(), plan)
 	if store.ObjExist(t.Context(), "kb-1", "tracked") {
@@ -467,7 +466,6 @@ func TestCleanupDatasetExternalDetachesFromRequestContext(t *testing.T) {
 		TenantID:     "tenant-1",
 		DatasetName:  "Dataset (kb-1)",
 		DocLocations: []string{"tracked"},
-		DocIDs:       []string{"doc-1"},
 	}
 
 	// Simulate a request whose context was canceled after the commit (client

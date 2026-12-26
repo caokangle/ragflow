@@ -527,7 +527,6 @@ type DatasetCleanupPlan struct {
 	TenantID     string
 	DatasetName  string
 	DocLocations []string
-	DocIDs       []string
 }
 
 // DeleteDatasetTx deletes a dataset's metadata rows through the caller-supplied
@@ -552,14 +551,14 @@ func (d *DatasetService) DeleteDatasetTx(ctx context.Context, db *gorm.DB, kb *e
 			Select("id", "name", "location").Where("kb_id = ?", kb.ID).Order("id").Find(&documents).Error; err != nil {
 			return fmt.Errorf("lock documents for dataset %s: %w", kb.ID, err)
 		}
-		plan = DatasetCleanupPlan{KBID: kb.ID, TenantID: kb.TenantID, DatasetName: datasetNameID, DocIDs: extractDocIDs(documents)}
+		plan = DatasetCleanupPlan{KBID: kb.ID, TenantID: kb.TenantID, DatasetName: datasetNameID}
 		for _, document := range documents {
 			if document.Location == nil || *document.Location == "" {
 				continue
 			}
 			plan.DocLocations = append(plan.DocLocations, *document.Location)
 		}
-		docIDs := plan.DocIDs
+		docIDs := extractDocIDs(documents)
 
 		// Serialize cleanup with event writers on the task rows before deleting logs.
 		var ingestionTaskIDs []string
@@ -679,9 +678,10 @@ func (d *DatasetService) CleanupDatasetExternal(ctx context.Context, plan Datase
 	} else if err := storageImpl.RemoveBucket(cleanupCtx, plan.KBID); err != nil {
 		common.Error("Dataset cleanup could not remove bucket", err, zap.String("dataset", plan.DatasetName), zap.String("kb_id", plan.KBID))
 	}
-	if len(plan.DocIDs) > 0 {
-		d.deleteDatasetEngineData(cleanupCtx, &entity.Knowledgebase{ID: plan.KBID, TenantID: plan.TenantID}, plan.DocIDs)
-	}
+	// Engine rows are owned by the dataset, not only by its document rows:
+	// dataset-scope compiled products use synthetic doc_ids, so the engine
+	// cleanup runs even when the dataset has no document left.
+	d.deleteDatasetEngineData(cleanupCtx, plan.KBID, plan.TenantID)
 	// The metadata values of the removed documents live in the document engine,
 	// which the DB transaction cannot reach: drop them once the rows that named
 	// them are committed away.
@@ -979,20 +979,26 @@ func extractDocIDs(docs []entity.Document) []string {
 	return ids
 }
 
-// deleteDatasetEngineData cleans up engine-level chunks and metadata for all
-// documents in a dataset being deleted. Called before the DB transaction
-// because engine operations are not transactional.
-func (d *DatasetService) deleteDatasetEngineData(ctx context.Context, kb *entity.Knowledgebase, docIDs []string) {
-	if d.docEngine == nil || len(docIDs) == 0 {
+// deleteDatasetEngineData removes every engine row of a deleted dataset from
+// the tenant's shared chunk store and its metadata store, selected by the exact
+// kb_id: document chunks, per-document compiled products, and dataset-scope
+// compiled products whose doc_id names no document row. Called after the DB
+// commit because engine operations are not transactional. An empty dataset or
+// tenant id skips the cleanup, so a delete can never widen to the whole index.
+func (d *DatasetService) deleteDatasetEngineData(ctx context.Context, kbID, tenantID string) {
+	if d.docEngine == nil {
 		return
 	}
-	indexName := fmt.Sprintf("ragflow_%s", kb.TenantID)
-
-	if _, err := d.docEngine.DeleteChunks(ctx, map[string]interface{}{"doc_id": docIDs}, indexName, kb.ID); err != nil {
-		common.Logger.Warn(fmt.Sprintf("deleteDataset: failed to delete chunks for kb %s: %v", kb.ID, err))
+	if strings.TrimSpace(kbID) == "" || strings.TrimSpace(tenantID) == "" {
+		common.Error("Dataset engine cleanup skipped: dataset or tenant id is empty", nil, zap.String("kb_id", kbID), zap.String("tenant_id", tenantID))
+		return
 	}
-	if _, err := d.docEngine.DeleteMetadata(ctx, map[string]interface{}{"kb_id": kb.ID}, kb.TenantID); err != nil {
-		common.Logger.Warn(fmt.Sprintf("deleteDataset: failed to delete metadata for kb %s: %v", kb.ID, err))
+	indexName := fmt.Sprintf("ragflow_%s", tenantID)
+	if _, err := d.docEngine.DeleteChunks(ctx, map[string]interface{}{"kb_id": kbID}, indexName, kbID); err != nil {
+		common.Warn("Dataset cleanup could not delete engine chunks", zap.String("kb_id", kbID), zap.String("index", indexName), zap.Error(err))
+	}
+	if _, err := d.docEngine.DeleteMetadata(ctx, map[string]interface{}{"kb_id": kbID}, tenantID); err != nil {
+		common.Warn("Dataset cleanup could not delete engine metadata", zap.String("kb_id", kbID), zap.Error(err))
 	}
 }
 

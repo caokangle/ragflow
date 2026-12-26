@@ -2,6 +2,7 @@ package elasticsearch
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -381,6 +382,50 @@ func TestDeleteChunksScopesByDataset(t *testing.T) {
 				t.Fatalf("delete query kept conflicting kb_id kb-2: %s", query)
 			}
 		})
+	}
+}
+
+// TestDeleteChunksDatasetDeleteIsExactKBTerm pins the body a dataset delete
+// sends: the kb_id-only condition becomes a single exact term filter on the
+// keyword kb_id field, so it removes every row of that dataset (including
+// dataset-scope compiled rows with synthetic doc_ids) and nothing else in the
+// shared tenant index.
+func TestDeleteChunksDatasetDeleteIsExactKBTerm(t *testing.T) {
+	var body []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Elastic-Product", "Elasticsearch")
+		switch r.Method {
+		case http.MethodHead:
+			w.WriteHeader(http.StatusOK)
+		case http.MethodPost:
+			if r.URL.Path != "/ragflow_tenant/_delete_by_query" {
+				t.Errorf("path=%s, want /ragflow_tenant/_delete_by_query", r.URL.Path)
+				http.Error(w, "unexpected request path", http.StatusNotFound)
+				return
+			}
+			body, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"deleted":7}`))
+		default:
+			t.Errorf("method=%s", r.Method)
+			http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer server.Close()
+	client, err := elasticsearch.NewClient(elasticsearch.Config{Addresses: []string{server.URL}})
+	if err != nil {
+		t.Fatalf("new elasticsearch client: %v", err)
+	}
+	engine := &Engine{client: client}
+	deleted, err := engine.DeleteChunks(t.Context(), map[string]interface{}{"kb_id": "kb-1"}, "ragflow_tenant", "kb-1")
+	if err != nil {
+		t.Fatalf("DeleteChunks: %v", err)
+	}
+	if deleted != 7 {
+		t.Fatalf("deleted=%d, want 7", deleted)
+	}
+	if want := `{"query":{"bool":{"filter":[{"term":{"kb_id":"kb-1"}}]}}}`; string(body) != want {
+		t.Fatalf("delete body = %s, want %s", body, want)
 	}
 }
 

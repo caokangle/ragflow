@@ -119,9 +119,6 @@ func TestDeleteDatasetProjectsDocumentColumns(t *testing.T) {
 	if len(plan.DocLocations) != 1 || plan.DocLocations[0] != "tracked" {
 		t.Errorf("cleanup plan locations = %v, want [tracked]", plan.DocLocations)
 	}
-	if len(plan.DocIDs) != 1 || plan.DocIDs[0] != "doc-1" {
-		t.Errorf("cleanup plan docIDs = %v, want [doc-1]", plan.DocIDs)
-	}
 	svc.CleanupDatasetExternal(t.Context(), plan)
 
 	// Locate the SELECT issued against the document table.
