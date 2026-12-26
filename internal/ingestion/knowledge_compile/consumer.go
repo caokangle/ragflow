@@ -31,6 +31,7 @@ import (
 	"ragflow/internal/dao"
 	"ragflow/internal/engine"
 	enginetypes "ragflow/internal/engine/types"
+	"ragflow/internal/entity"
 	kccommon "ragflow/internal/ingestion/component/knowledge_compiler/common"
 	"ragflow/internal/service/nav"
 
@@ -394,6 +395,31 @@ func (c *Consumer) datasetExists(ctx context.Context, datasetID string) (bool, e
 	return knowledgebaseExists(c.db.WithContext(ctx), datasetID, false)
 }
 
+func (c *Consumer) existingDocumentIDs(ctx context.Context, datasetID string, docIDs []string) (map[string]bool, error) {
+	if c.db == nil || strings.TrimSpace(datasetID) == "" || len(docIDs) == 0 {
+		return nil, nil
+	}
+	uniqueIDs := common.DeduplicateSorted(docIDs)
+	if len(uniqueIDs) == 0 {
+		return nil, nil
+	}
+	existing := make(map[string]bool, len(uniqueIDs))
+	const batchSize = 500
+	for start := 0; start < len(uniqueIDs); start += batchSize {
+		end := min(start+batchSize, len(uniqueIDs))
+		var ids []string
+		if err := c.db.WithContext(ctx).Model(&entity.Document{}).
+			Where("kb_id = ? AND id IN ?", datasetID, uniqueIDs[start:end]).
+			Pluck("id", &ids).Error; err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			existing[id] = true
+		}
+	}
+	return existing, nil
+}
+
 func (c *Consumer) resolveDocEngine() engine.DocEngine {
 	if c.docEngine != nil {
 		return c.docEngine
@@ -463,11 +489,12 @@ func (c *Consumer) verifyWriteFence(ctx context.Context, kb, token string) error
 //  1. Pre-write short DB fence confirms the dataset is live and the claim token
 //     still matches, then immediately releases the DB lock.
 //  2. fn executes completely outside any DB transaction/lock (0 ms DB lock held
-//     during ES HTTP or LLM calls).
+//     during ES HTTP or LLM calls). Concurrent engine-write batches drain any
+//     already-started in-flight workers on cancellation before fn returns.
 //  3. Post-write short DB fence re-checks dataset liveness and claim ownership;
 //     if the dataset was deleted during fn (errDatasetDeleted), run an exact
-//     kb_id DeleteChunks sweep outside the DB transaction to erase any rows
-//     written during the delete window.
+//     kb_id DeleteChunks sweep outside the DB transaction strictly after all
+//     in-flight writes have returned.
 func (c *Consumer) runGuardedWrite(ctx context.Context, tenant, kb, token string, fn func() error) error {
 	if err := c.verifyWriteFence(ctx, kb, token); err != nil {
 		return err
@@ -753,27 +780,11 @@ func (c *Consumer) processBatch(ctx context.Context, tenant, kb, token string, e
 		zap.String("dataset_id", kb),
 		zap.String("tenant_id", tenant),
 		zap.Int("entries", len(entries)))
-	c.mu.Lock()
-	if c.tombs == nil {
-		c.tombs = map[string]map[string]uint64{}
-	}
-	tomb := c.tombs[kb]
-	var completed []BacklogEntry
-	var deleted []string
-	var disabled []BacklogEntry
-	// Per-document tombstone clears are staged locally and committed only after
-	// the write/delete paths below return without error, so a failed batch
-	// leaves c.tombs untouched and can be retried on reclaim.
-	var pendingTombClear []string
-	// Reconcile each document to its last event before classifying it as
-	// deleted or completed. A completion and a deletion for the same doc can
-	// land in the same batch, and completions/deletions can also arrive out of
-	// order across batches. The LAST event for a doc (by backlog append order)
-	// decides its fate, so we must not delete a doc that was re-ingested after
-	// its deletion, nor merge a completion shadowed by a later deletion. Queue
-	// positions preserve the backlog's append order and the last write wins,
-	// which is exactly the re-parse (completed last) vs delete
-	// (deleted last) semantics we want.
+	// Fold same-batch events per document with tombstone absorption: once
+	// doc_deleted appears for a doc in this batch, lock its fate to doc_deleted
+	// so a late-arriving non-delete event (e.g. doc_completed published in the
+	// narrow window before document row deletion) cannot overwrite doc_deleted
+	// and skip StripMergedSources.
 	type docState struct {
 		winEvent EventType
 		variants []string
@@ -786,10 +797,51 @@ func (c *Consumer) processBatch(ctx context.Context, tenant, kb, token string, e
 			byDoc[e.DocID] = &docState{winEvent: et, variants: e.Variants}
 			continue
 		}
-		// Later entries overwrite earlier ones: last event wins.
+		if st.winEvent == EventTypeDeleted {
+			continue
+		}
 		st.winEvent = et
 		st.variants = e.Variants
 	}
+	// Before merging any non-deleted document, verify its row still exists in
+	// document; missing rows are promoted to doc_deleted so their contributions
+	// are stripped instead of re-merged.
+	if c.db != nil {
+		nonDeleted := make([]string, 0, len(byDoc))
+		for docID, st := range byDoc {
+			if st.winEvent != EventTypeDeleted && strings.TrimSpace(docID) != "" {
+				nonDeleted = append(nonDeleted, docID)
+			}
+		}
+		if len(nonDeleted) > 0 {
+			existingDocs, err := c.existingDocumentIDs(ctx, kb, nonDeleted)
+			if err != nil {
+				return err
+			}
+			for _, docID := range nonDeleted {
+				if !existingDocs[docID] {
+					common.Info("knowledge_compile: document missing from DB before merge, treating as deleted",
+						zap.String("dataset_id", kb),
+						zap.String("doc_id", docID),
+						zap.String("original_event", string(byDoc[docID].winEvent)))
+					byDoc[docID].winEvent = EventTypeDeleted
+					byDoc[docID].variants = nil
+				}
+			}
+		}
+	}
+	c.mu.Lock()
+	if c.tombs == nil {
+		c.tombs = map[string]map[string]uint64{}
+	}
+	tomb := c.tombs[kb]
+	var completed []BacklogEntry
+	var deleted []string
+	var disabled []BacklogEntry
+	// Per-document tombstone clears are staged locally and committed only after
+	// the write/delete paths below return without error, so a failed batch
+	// leaves c.tombs untouched and can be retried on reclaim.
+	var pendingTombClear []string
 	for docID, st := range byDoc {
 		switch st.winEvent {
 		case EventTypeDeleted:

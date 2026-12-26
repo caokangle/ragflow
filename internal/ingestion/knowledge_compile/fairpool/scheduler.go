@@ -374,13 +374,15 @@ func (s *Scheduler) resolveDocKey(ctx context.Context) string {
 	return fmt.Sprintf("anon-%d", s.anonSeq.Add(1))
 }
 
-func (s *Scheduler) cancelTasks(tasks []*queuedTask) {
+func (s *Scheduler) cancelTasks(tasks []*queuedTask) []*queuedTask {
 	if len(tasks) == 0 {
-		return
+		return nil
 	}
+	var inFlight []*queuedTask
 	s.mu.Lock()
 	for _, t := range tasks {
 		if t.removed {
+			inFlight = append(inFlight, t)
 			continue
 		}
 		if dq, ok := s.docs[t.docID]; ok {
@@ -394,6 +396,7 @@ func (s *Scheduler) cancelTasks(tasks []*queuedTask) {
 		}
 	}
 	s.mu.Unlock()
+	return inFlight
 }
 
 // Submit enqueues a single job and waits for its completion or ctx cancellation.
@@ -440,6 +443,18 @@ func (s *Scheduler) Submit(ctx context.Context, fn Job) error {
 // to complete (or aborts queued tasks immediately on ctx cancellation), logs
 // batch queue/execution telemetry, and returns the first non-nil error.
 func (s *Scheduler) RunBatch(ctx context.Context, jobs []Job) error {
+	return s.runBatch(ctx, jobs, 0)
+}
+
+// RunBatchWaitInFlight behaves like RunBatch, except that on ctx cancellation
+// it evicts still-queued tasks immediately and waits up to drainTimeout for any
+// tasks from this batch that were already popped by workers to finish before
+// returning.
+func (s *Scheduler) RunBatchWaitInFlight(ctx context.Context, jobs []Job, drainTimeout time.Duration) error {
+	return s.runBatch(ctx, jobs, drainTimeout)
+}
+
+func (s *Scheduler) runBatch(ctx context.Context, jobs []Job, drainTimeout time.Duration) error {
 	if len(jobs) == 0 {
 		return nil
 	}
@@ -506,9 +521,26 @@ func (s *Scheduler) RunBatch(ctx context.Context, jobs []Job) error {
 				firstErr = out.err
 			}
 		case <-ctx.Done():
-			s.cancelTasks(tasks[i:])
+			inFlight := s.cancelTasks(tasks[i:])
 			if firstErr == nil {
 				firstErr = ctx.Err()
+			}
+			if drainTimeout > 0 && len(inFlight) > 0 {
+				timer := time.NewTimer(drainTimeout)
+				for _, running := range inFlight {
+					select {
+					case <-running.done:
+					case <-timer.C:
+						common.Warn("knowledge_compile: timed out draining in-flight pool jobs after cancel",
+							zap.String("doc_id", docID),
+							zap.String("pool", s.name),
+							zap.Int("in_flight", len(inFlight)),
+							zap.Duration("drain_timeout", drainTimeout))
+						goto drainDone
+					}
+				}
+			drainDone:
+				timer.Stop()
 			}
 			goto done
 		}

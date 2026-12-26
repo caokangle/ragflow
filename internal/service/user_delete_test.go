@@ -474,10 +474,11 @@ func TestDeleteUserRemovesKnowledgeCompileQueuesAndOrphans(t *testing.T) {
 }
 
 // TestDeleteUserFollowsGlobalKnowledgeCompileLockOrder pins that user deletion
-// deletes knowledgebase -> knowledge_compile_docs -> inflight/backlog/wiki_document_dirty
-// for both owned datasets and orphaned tenant compile rows, matching scheduler
-// Publish/Claim/Ack and DeleteDatasetTx so concurrent MySQL transactions cannot
-// form a deadlock cycle.
+// merges owned and orphan tenant dataset IDs and deletes strictly in the global
+// monotonic order knowledgebase -> all knowledge_compile_docs -> all queue
+// sub-tables (inflight/backlog/wiki_document_dirty), matching scheduler
+// Publish/Claim/Ack and DeleteDatasetTx so concurrent MySQL REPEATABLE READ
+// transactions cannot form a deadlock cycle.
 func TestDeleteUserFollowsGlobalKnowledgeCompileLockOrder(t *testing.T) {
 	db := setupUserDeletionDB(t)
 	insert := func(query string, args ...interface{}) {
@@ -490,15 +491,19 @@ func TestDeleteUserFollowsGlobalKnowledgeCompileLockOrder(t *testing.T) {
 	insert("INSERT INTO tenant (id, parser_ids) VALUES (?, ?)", "user-1", "general")
 	insert("INSERT INTO user_tenant (id, user_id, tenant_id, role, invited_by) VALUES (?, ?, ?, ?, ?)", "owner", "user-1", "user-1", "owner", "user-1")
 	insert("INSERT INTO knowledgebase (id, tenant_id, name, embd_id, permission, created_by, parser_id) VALUES (?, ?, ?, ?, ?, ?, ?)", "own-kb", "user-1", "Own", "embd", "me", "user-1", "general")
+	insert("INSERT INTO knowledgebase (id, tenant_id, name, embd_id, permission, created_by, parser_id) VALUES (?, ?, ?, ?, ?, ?, ?)", "shared-kb", "team", "Shared", "embd", "me", "user-1", "general")
+	insert("INSERT INTO knowledgebase (id, tenant_id, name, embd_id, permission, created_by, parser_id) VALUES (?, ?, ?, ?, ?, ?, ?)", "other-kb", "other-tenant", "Other", "embd", "me", "user-2", "general")
 	insert("INSERT INTO document (id, kb_id, name, parser_id, parser_config, type, created_by, suffix, location) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", "own-doc", "own-kb", "Own Doc", "general", "{}", "pdf", "user-1", "pdf", "own.pdf")
 
-	for _, item := range []struct{ kbID, docID string }{
-		{"own-kb", "own-doc"},
-		{"orphan-kb", "orphan-doc"},
+	for _, item := range []struct{ kbID, tenantID, docID string }{
+		{"own-kb", "user-1", "own-doc"},
+		{"shared-kb", "team", "shared-doc"},
+		{"orphan-kb", "user-1", "orphan-doc"},
+		{"other-kb", "other-tenant", "other-doc"},
 	} {
 		if err := db.Create(&entity.KnowledgeCompileDataset{
 			DatasetID: item.kbID,
-			TenantID:  "user-1",
+			TenantID:  item.tenantID,
 			State:     entity.DatasetStateRunning,
 		}).Error; err != nil {
 			t.Fatal(err)
@@ -520,7 +525,7 @@ func TestDeleteUserFollowsGlobalKnowledgeCompileLockOrder(t *testing.T) {
 		if err := db.Create(&entity.WikiDocumentDirty{
 			DocumentID:       item.docID,
 			DatasetID:        item.kbID,
-			TenantID:         "user-1",
+			TenantID:         item.tenantID,
 			Revision:         1,
 			AffectedChunkIDs: `["c1"]`,
 			State:            entity.WikiDirtyStatePending,
@@ -529,7 +534,14 @@ func TestDeleteUserFollowsGlobalKnowledgeCompileLockOrder(t *testing.T) {
 		}
 	}
 
-	var deleteOrder []string
+	var opOrder []string
+	if err := db.Callback().Query().Before("gorm:query").Register("record_user_delete_compile_lock", func(tx *gorm.DB) {
+		if tx.Statement.Table == "knowledge_compile_docs" {
+			opOrder = append(opOrder, "lock:knowledge_compile_docs")
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Callback().Delete().Before("gorm:delete").Register("record_user_delete_lock_order", func(tx *gorm.DB) {
 		switch tx.Statement.Table {
 		case "knowledgebase",
@@ -537,34 +549,54 @@ func TestDeleteUserFollowsGlobalKnowledgeCompileLockOrder(t *testing.T) {
 			"knowledge_compile_docs_inflight",
 			"knowledge_compile_docs_backlog",
 			"wiki_document_dirty":
-			deleteOrder = append(deleteOrder, tx.Statement.Table)
+			opOrder = append(opOrder, tx.Statement.Table)
 		}
 	}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Callback().Delete().Remove("record_user_delete_lock_order") })
+	t.Cleanup(func() {
+		_ = db.Callback().Query().Remove("record_user_delete_compile_lock")
+		_ = db.Callback().Delete().Remove("record_user_delete_lock_order")
+	})
 
 	svc := UserDeletionService{engine: &deletionEngine{}, storage: &deletionStorage{}}
 	if _, _, err := svc.DeleteTx(t.Context(), dao.DB, &entity.User{ID: "user-1", Email: "user@example.com"}); err != nil {
 		t.Fatalf("DeleteTx: %v", err)
 	}
 
-	// Expected sequence:
-	// 1) Dataset delete phase: knowledgebase -> knowledge_compile_docs -> inflight -> backlog -> wiki_document_dirty (by doc, by kb)
-	// 2) Tenant orphan phase: knowledge_compile_docs -> inflight -> backlog -> wiki_document_dirty
+	// Expected strictly monotonic sequence:
+	// 1) knowledgebase
+	// 2) ALL knowledge_compile_docs locks & deletes (owned + cross-tenant + orphan tenant rows)
+	// 3) ALL queue sub-table deletes (inflight -> backlog -> wiki_document_dirty)
 	want := []string{
 		"knowledgebase",
+		"lock:knowledge_compile_docs",
+		"knowledge_compile_docs",
 		"knowledge_compile_docs",
 		"knowledge_compile_docs_inflight",
 		"knowledge_compile_docs_backlog",
 		"wiki_document_dirty",
 		"wiki_document_dirty",
-		"knowledge_compile_docs",
-		"knowledge_compile_docs_inflight",
-		"knowledge_compile_docs_backlog",
 		"wiki_document_dirty",
 	}
-	if !slices.Equal(deleteOrder, want) {
-		t.Fatalf("delete lock order = %v, want %v", deleteOrder, want)
+	if !slices.Equal(opOrder, want) {
+		t.Fatalf("delete lock order = %v, want %v", opOrder, want)
+	}
+
+	// Verify owned, cross-tenant, and orphan rows are all deleted while unrelated
+	// tenant data stays untouched.
+	for _, table := range []interface{}{
+		&entity.KnowledgeCompileDataset{},
+		&entity.KnowledgeCompileInflight{},
+		&entity.KnowledgeCompileBacklog{},
+		&entity.WikiDocumentDirty{},
+	} {
+		var ids []string
+		if err := db.Model(table).Pluck("dataset_id", &ids).Error; err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(ids, []string{"other-kb"}) {
+			t.Fatalf("%T remaining dataset_ids = %v, want [other-kb]", table, ids)
+		}
 	}
 }

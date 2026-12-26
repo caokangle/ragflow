@@ -481,7 +481,7 @@ func (w engineWriter) WriteMerged(ctx context.Context, tenant, kb string, produc
 			return err
 		})
 	}
-	if err := runCompilerJobs(ctx, jobs); err != nil {
+	if err := runCompilerWriteJobs(ctx, jobs); err != nil {
 		return err
 	}
 	if recorder != nil {
@@ -656,7 +656,7 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 			return err
 		})
 	}
-	if err := runCompilerJobs(ctx, jobs); err != nil {
+	if err := runCompilerWriteJobs(ctx, jobs); err != nil {
 		return err
 	}
 	if len(staleIDs) > 0 {
@@ -1207,7 +1207,7 @@ func (w engineWriter) StripMergedSources(ctx context.Context, tenant, kb string,
 		}
 		offset += batchSize
 	}
-	if err := runCompilerJobs(ctx, jobs); err != nil {
+	if err := runCompilerWriteJobs(ctx, jobs); err != nil {
 		return err
 	}
 	if len(toDeleteIDs) > 0 {
@@ -2091,7 +2091,7 @@ func (w engineWriter) insertWikiGraphChunks(ctx context.Context, tenant, kb stri
 			return err
 		})
 	}
-	if err := runCompilerJobs(ctx, jobs); err != nil {
+	if err := runCompilerWriteJobs(ctx, jobs); err != nil {
 		return err
 	}
 	// Graph rows are dataset-level too: nothing else records them, so a restore

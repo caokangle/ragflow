@@ -426,3 +426,137 @@ func TestFairScheduler_StatsCleanImmediatelyOnReturn(t *testing.T) {
 		t.Fatalf("after Resize+Submit return: stale stats %+v, want ActiveWorkers=0 ActiveDocs=0", st)
 	}
 }
+
+func TestFairScheduler_RunBatchWaitInFlightDrainsActiveAndEvictsQueued(t *testing.T) {
+	pool := New("llm", 2)
+	t.Cleanup(pool.StopWait)
+
+	var started, completed atomic.Int32
+	bothRunning := make(chan struct{})
+	var bothOnce sync.Once
+	release := make(chan struct{})
+
+	jobs := make([]Job, 6)
+	for i := range jobs {
+		jobs[i] = func() error {
+			if started.Add(1) >= 2 {
+				bothOnce.Do(func() { close(bothRunning) })
+			}
+			<-release
+			completed.Add(1)
+			return nil
+		}
+	}
+
+	cancelCtx, cancel := context.WithCancel(WithDocID(context.Background(), "doc-drain"))
+	batchDone := make(chan error, 1)
+	go func() {
+		batchDone <- pool.RunBatchWaitInFlight(cancelCtx, jobs, 5*time.Second)
+	}()
+
+	select {
+	case <-bothRunning:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("timed out waiting for 2 in-flight jobs to start")
+	}
+
+	// Cancel ctx while 2 jobs are in-flight and 4 are queued.
+	cancel()
+
+	// Queued 4 tasks must be evicted promptly while RunBatchWaitInFlight keeps
+	// blocking until the 2 already-started in-flight jobs finish.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if pool.Stats().QueuedTasks == 0 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := pool.Stats().QueuedTasks; got != 0 {
+		close(release)
+		t.Fatalf("queued tasks after cancel = %d, want 0", got)
+	}
+
+	select {
+	case err := <-batchDone:
+		close(release)
+		t.Fatalf("RunBatchWaitInFlight returned early (%v) while in-flight jobs were still running", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case err := <-batchDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunBatchWaitInFlight error = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunBatchWaitInFlight did not return after in-flight jobs completed")
+	}
+
+	if got := started.Load(); got != 2 {
+		t.Fatalf("started jobs = %d, want 2 (queued 4 must be evicted)", got)
+	}
+	if got := completed.Load(); got != 2 {
+		t.Fatalf("completed in-flight jobs = %d, want 2", got)
+	}
+	if st := pool.Stats(); st.ActiveWorkers != 0 || st.QueuedTasks != 0 || st.ActiveDocs != 0 {
+		t.Fatalf("post-drain stats = %+v, want all zero", st)
+	}
+}
+
+func TestFairScheduler_RunBatchWaitInFlightRespectsDrainTimeout(t *testing.T) {
+	pool := New("llm", 1)
+	t.Cleanup(pool.StopWait)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+
+	cancelCtx, cancel := context.WithCancel(WithDocID(context.Background(), "doc-timeout"))
+	batchDone := make(chan error, 1)
+	go func() {
+		batchDone <- pool.RunBatchWaitInFlight(cancelCtx, []Job{
+			func() error {
+				close(started)
+				<-release
+				return nil
+			},
+		}, 35*time.Millisecond)
+	}()
+
+	<-started
+	cancel()
+
+	startWait := time.Now()
+	select {
+	case err := <-batchDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunBatchWaitInFlight error = %v, want context.Canceled", err)
+		}
+		if elapsed := time.Since(startWait); elapsed < 20*time.Millisecond {
+			t.Fatalf("RunBatchWaitInFlight returned too early (%v), expected to wait up to drain timeout", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunBatchWaitInFlight did not respect drain timeout")
+	}
+
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if pool.Stats().ActiveWorkers == 0 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if st := pool.Stats(); st.ActiveWorkers != 0 {
+		t.Fatalf("worker failed to finish after release: %+v", st)
+	}
+}

@@ -19,7 +19,9 @@ package knowledge_compile
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1155,4 +1157,362 @@ func (b *beforeAckClaimer) Ack(ctx context.Context, datasetID, token string, bat
 		b.beforeAck()
 	}
 	return b.Claimer.Ack(ctx, datasetID, token, batch)
+}
+
+type retractionRecordingWriter struct {
+	fakeWriter
+	deletedDocLevel []string
+	strippedSources []string
+	deletedStruct   []string
+}
+
+func (w *retractionRecordingWriter) DeleteDocLevelForDocs(_ context.Context, _, _ string, docs []string) error {
+	w.deletedDocLevel = append(w.deletedDocLevel, docs...)
+	return nil
+}
+
+func (w *retractionRecordingWriter) StripMergedSources(_ context.Context, _, _ string, docs []string) error {
+	w.strippedSources = append(w.strippedSources, docs...)
+	return nil
+}
+
+func (w *retractionRecordingWriter) DeleteStructureForDocs(_ context.Context, _, _ string, docs []string) error {
+	w.deletedStruct = append(w.deletedStruct, docs...)
+	return nil
+}
+
+func (w *retractionRecordingWriter) DeleteMergedWikiPages(context.Context, string, string, []string) error {
+	return nil
+}
+
+// TestConsumerProcessBatchTombstoneWinsOverLateCompletedInSameBatch pins that
+// once doc_deleted appears for a document in a batch, no subsequent non-delete
+// event (such as a late doc_completed published before document row deletion)
+// in the same batch can overwrite it and bypass StripMergedSources.
+func TestConsumerProcessBatchTombstoneWinsOverLateCompletedInSameBatch(t *testing.T) {
+	cases := []struct {
+		name    string
+		entries []BacklogEntry
+	}{
+		{
+			name: "doc_deleted followed by late doc_completed",
+			entries: []BacklogEntry{
+				{DocID: "doc-del", EventType: string(EventTypeDeleted), Variants: []string{"structure"}},
+				{DocID: "doc-del", EventType: string(EventTypeCompleted), Variants: []string{"structure"}},
+				{DocID: "doc-live", EventType: string(EventTypeCompleted), Variants: []string{"structure"}},
+			},
+		},
+		{
+			name: "doc_completed then doc_deleted then late doc_completed and doc_enabled",
+			entries: []BacklogEntry{
+				{DocID: "doc-del", EventType: string(EventTypeCompleted), Variants: []string{"structure"}},
+				{DocID: "doc-del", EventType: string(EventTypeDeleted), Variants: []string{"structure"}},
+				{DocID: "doc-del", EventType: string(EventTypeCompleted), Variants: []string{"structure"}},
+				{DocID: "doc-del", EventType: string(EventTypeEnabled), Variants: []string{"structure"}},
+				{DocID: "doc-live", EventType: string(EventTypeCompleted), Variants: []string{"structure"}},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, _ := newDeletedDatasetTestDB(t)
+			seedTestKnowledgebase(t, db, "kb-tomb", "tenant-1")
+			// Seed BOTH docs in DB to emulate the exact narrow window where
+			// document_crud.go published doc_deleted before deleting the document row.
+			seedTestDocument(t, db, "kb-tomb", "tenant-1", "doc-del")
+			seedTestDocument(t, db, "kb-tomb", "tenant-1", "doc-live")
+
+			previousNav := nav.GetNavService()
+			navRec := &recordingNavService{}
+			nav.SetNavService(navRec)
+			t.Cleanup(func() { nav.SetNavService(previousNav) })
+
+			writer := &retractionRecordingWriter{}
+			reader := &hookReader{
+				products: []kccommon.Product{
+					{
+						ID: "p-del", TenantID: "tenant-1", DocID: "doc-del",
+						Variant: kccommon.VariantStructure, Kind: "knowledge_graph",
+						Content: `{"name":"DeletedEntity","description":"must not merge"}`,
+						Meta:    map[string]any{"name": "DeletedEntity", "entity_type": "entity", "source_chunk_ids": []string{"c-del"}},
+					},
+					{
+						ID: "p-live", TenantID: "tenant-1", DocID: "doc-live",
+						Variant: kccommon.VariantStructure, Kind: "knowledge_graph",
+						Content: `{"name":"LiveEntity","description":"must merge"}`,
+						Meta:    map[string]any{"name": "LiveEntity", "entity_type": "entity", "source_chunk_ids": []string{"c-live"}},
+					},
+				},
+			}
+			consumer := NewConsumer(
+				NewFakeScheduler(),
+				WithReader(reader),
+				WithWriter(writer),
+				withWikiContributionStore(&recordingContributionStore{}),
+				WithDeduperFactory(func(context.Context, string) (Deduper, error) { return noopBatchDeduper{}, nil }),
+			)
+			consumer.db = db
+
+			if err := consumer.processBatch(t.Context(), "tenant-1", "kb-tomb", "", tc.entries, nil); err != nil {
+				t.Fatalf("processBatch: %v", err)
+			}
+
+			if !slices.Equal(writer.deletedDocLevel, []string{"doc-del"}) {
+				t.Fatalf("DeleteDocLevelForDocs = %v, want [doc-del]", writer.deletedDocLevel)
+			}
+			if !slices.Equal(writer.strippedSources, []string{"doc-del"}) {
+				t.Fatalf("StripMergedSources = %v, want [doc-del]", writer.strippedSources)
+			}
+			if !slices.Equal(writer.deletedStruct, []string{"doc-del"}) {
+				t.Fatalf("DeleteStructureForDocs = %v, want [doc-del]", writer.deletedStruct)
+			}
+			if len(writer.buckets) != 1 || writer.buckets[0].Name != "LiveEntity" {
+				t.Fatalf("WriteMergedStructure buckets = %+v, want only LiveEntity", writer.buckets)
+			}
+		})
+	}
+}
+
+// TestConsumerProcessBatchTreatsMissingDocumentRowAsDeleted pins that when a
+// batch carries a non-delete event (doc_completed/doc_enabled) for a document
+// whose row no longer exists in the document table, processBatch treats it as
+// deleted (runs StripMergedSources and retraction instead of merging stale
+// contributions).
+func TestConsumerProcessBatchTreatsMissingDocumentRowAsDeleted(t *testing.T) {
+	db, _ := newDeletedDatasetTestDB(t)
+	seedTestKnowledgebase(t, db, "kb-missing-doc", "tenant-1")
+	seedTestDocument(t, db, "kb-missing-doc", "tenant-1", "doc-live")
+	// Deliberately do NOT seed doc-gone or doc-gone-enabled in document table.
+
+	previousNav := nav.GetNavService()
+	navRec := &recordingNavService{}
+	nav.SetNavService(navRec)
+	t.Cleanup(func() { nav.SetNavService(previousNav) })
+
+	writer := &retractionRecordingWriter{}
+	reader := &hookReader{
+		products: []kccommon.Product{
+			{
+				ID: "p-gone", TenantID: "tenant-1", DocID: "doc-gone",
+				Variant: kccommon.VariantStructure, Kind: "knowledge_graph",
+				Content: `{"name":"GhostEntity","description":"must not merge"}`,
+				Meta:    map[string]any{"name": "GhostEntity", "entity_type": "entity", "source_chunk_ids": []string{"c-gone"}},
+			},
+			{
+				ID: "p-live", TenantID: "tenant-1", DocID: "doc-live",
+				Variant: kccommon.VariantStructure, Kind: "knowledge_graph",
+				Content: `{"name":"LiveEntity","description":"must merge"}`,
+				Meta:    map[string]any{"name": "LiveEntity", "entity_type": "entity", "source_chunk_ids": []string{"c-live"}},
+			},
+		},
+	}
+	consumer := NewConsumer(
+		NewFakeScheduler(),
+		WithReader(reader),
+		WithWriter(writer),
+		withWikiContributionStore(&recordingContributionStore{}),
+		WithDeduperFactory(func(context.Context, string) (Deduper, error) { return noopBatchDeduper{}, nil }),
+	)
+	consumer.db = db
+
+	entries := []BacklogEntry{
+		{DocID: "doc-gone", EventType: string(EventTypeCompleted), Variants: []string{"structure"}},
+		{DocID: "doc-gone-enabled", EventType: string(EventTypeEnabled), Variants: []string{"structure"}},
+		{DocID: "doc-live", EventType: string(EventTypeCompleted), Variants: []string{"structure"}},
+	}
+	if err := consumer.processBatch(t.Context(), "tenant-1", "kb-missing-doc", "", entries, nil); err != nil {
+		t.Fatalf("processBatch: %v", err)
+	}
+
+	wantDeleted := []string{"doc-gone", "doc-gone-enabled"}
+	if !slices.Equal(writer.deletedDocLevel, wantDeleted) {
+		t.Fatalf("DeleteDocLevelForDocs = %v, want %v", writer.deletedDocLevel, wantDeleted)
+	}
+	if !slices.Equal(writer.strippedSources, wantDeleted) {
+		t.Fatalf("StripMergedSources = %v, want %v", writer.strippedSources, wantDeleted)
+	}
+	if !slices.Equal(writer.deletedStruct, wantDeleted) {
+		t.Fatalf("DeleteStructureForDocs = %v, want %v", writer.deletedStruct, wantDeleted)
+	}
+	if len(writer.buckets) != 1 || writer.buckets[0].Name != "LiveEntity" {
+		t.Fatalf("WriteMergedStructure buckets = %+v, want only LiveEntity", writer.buckets)
+	}
+}
+
+type drainOrderTrackingEngine struct {
+	purgeTrackingEngine
+	activeInserts     atomic.Int32
+	insertCalls       atomic.Int32
+	deleteCalls       atomic.Int32
+	activeAtDelete    atomic.Int32
+	twoStarted        chan struct{}
+	twoStartedOnce    sync.Once
+	cancelObserved    chan struct{}
+	cancelOnce        sync.Once
+	allowInsertFinish chan struct{}
+}
+
+func (e *drainOrderTrackingEngine) GetType() string { return "elasticsearch" }
+
+func (e *drainOrderTrackingEngine) InsertChunks(ctx context.Context, chunks []map[string]interface{}, indexName, datasetID, _ string) ([]string, error) {
+	e.activeInserts.Add(1)
+	defer e.activeInserts.Add(-1)
+	if e.insertCalls.Add(1) >= 2 {
+		e.twoStartedOnce.Do(func() { close(e.twoStarted) })
+	}
+	// Simulate an in-flight ES HTTP bulk write that has already been sent on the
+	// wire: wait until ctx cancels (if it does) and then finish writing after
+	// allowInsertFinish closes, modelling a write landing tens of milliseconds
+	// after batchCtx cancellation.
+	select {
+	case <-ctx.Done():
+		e.cancelOnce.Do(func() { close(e.cancelObserved) })
+	case <-e.allowInsertFinish:
+	}
+	<-e.allowInsertFinish
+	return e.purgeTrackingEngine.InsertChunks(ctx, chunks, indexName, datasetID, "")
+}
+
+func (e *drainOrderTrackingEngine) DeleteChunks(ctx context.Context, condition map[string]interface{}, indexName, datasetID string) (int64, error) {
+	e.activeAtDelete.Store(e.activeInserts.Load())
+	e.deleteCalls.Add(1)
+	return e.purgeTrackingEngine.DeleteChunks(ctx, condition, indexName, datasetID)
+}
+
+// TestConsumerDrainsInFlightEngineWritesBeforeDeletedDatasetPurge verifies that
+// when heartbeat loss / dataset deletion cancels batchCtx mid-WriteMergedStructure,
+// queued write shards are evicted immediately, already-started in-flight
+// InsertChunks workers are deterministically drained first, and the fallback
+// DeleteChunks({"kb_id": kb}) sweep runs strictly AFTER the last in-flight
+// InsertChunks returns — leaving 0 ghost rows.
+func TestConsumerDrainsInFlightEngineWritesBeforeDeletedDatasetPurge(t *testing.T) {
+	prevWorkers := compilerPool.Stats().DesiredWorkers
+	SetCompilerConcurrency(2)
+	t.Cleanup(func() { SetCompilerConcurrency(prevWorkers) })
+
+	db, s := newDeletedDatasetTestDB(t)
+	seedTestKnowledgebase(t, db, "kb-drain", "tenant-1")
+	seedTestKnowledgebase(t, db, "kb-sibling", "tenant-1")
+	seedTestDocument(t, db, "kb-drain", "tenant-1", "doc-1")
+
+	if err := s.Publish(t.Context(), "tenant-1", "kb-drain", "doc-1", string(EventTypeCompleted),
+		[]string{"structure"}, []string{kccommon.TaskTypeGraph}); err != nil {
+		t.Fatal(err)
+	}
+	cr, ok, err := s.Claim(t.Context(), "kb-drain")
+	if err != nil || !ok {
+		t.Fatalf("Claim: ok=%v err=%v", ok, err)
+	}
+
+	previousNav := nav.GetNavService()
+	nav.SetNavService(&recordingNavService{})
+	t.Cleanup(func() { nav.SetNavService(previousNav) })
+
+	// 450 distinct entities -> 451 rows (including kg_build_meta) -> 3 shards of
+	// 200+200+51 on the 2-worker compilerPool (2 in-flight, 1 queued).
+	products := make([]kccommon.Product, 0, 450)
+	for i := range 450 {
+		name := fmt.Sprintf("Entity_%03d", i)
+		products = append(products, kccommon.Product{
+			ID:       fmt.Sprintf("p-%03d", i),
+			TenantID: "tenant-1",
+			DocID:    "doc-1",
+			Variant:  kccommon.VariantStructure,
+			Kind:     "knowledge_graph",
+			Content:  fmt.Sprintf(`{"name":%q,"description":"desc %d"}`, name, i),
+			Meta:     map[string]any{"name": name, "entity_type": "entity", "source_chunk_ids": []string{"c1"}},
+		})
+	}
+
+	eng := &drainOrderTrackingEngine{
+		purgeTrackingEngine: purgeTrackingEngine{
+			rows: []map[string]interface{}{
+				{"_index": "ragflow_tenant-1", "id": "sibling-row", "kb_id": "kb-sibling"},
+			},
+		},
+		twoStarted:        make(chan struct{}),
+		cancelObserved:    make(chan struct{}),
+		allowInsertFinish: make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		select {
+		case <-eng.allowInsertFinish:
+		default:
+			close(eng.allowInsertFinish)
+		}
+	})
+
+	writer := engineWriter{
+		eng:             eng,
+		db:              db,
+		resolveLanguage: func(context.Context, string) (string, error) { return "English", nil },
+	}
+	consumer := NewConsumer(
+		s,
+		WithHeartbeat(15*time.Millisecond),
+		WithReader(&hookReader{products: products}),
+		WithWriter(writer),
+		withWikiContributionStore(&recordingContributionStore{}),
+		WithDeduperFactory(func(context.Context, string) (Deduper, error) { return noopBatchDeduper{}, nil }),
+	)
+	consumer.db = db
+	consumer.docEngine = eng
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		consumer.processClaim(t.Context(), cr)
+	}()
+
+	// Wait until both pool workers are actively inside InsertChunks (shard 3 is queued).
+	select {
+	case <-eng.twoStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for 2 InsertChunks workers to start")
+	}
+
+	// Delete dataset so heartbeat TouchClaim fails and cancels batchCtx.
+	deleteTestDatasetRows(t, db, "kb-drain")
+
+	select {
+	case <-eng.cancelObserved:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for heartbeat cancellation to reach in-flight InsertChunks")
+	}
+
+	// Keep in-flight InsertChunks blocked for 50ms after cancellation: the
+	// fallback DeleteChunks sweep MUST NOT fire yet!
+	time.Sleep(50 * time.Millisecond)
+	if got := eng.deleteCalls.Load(); got != 0 {
+		t.Fatalf("DeleteChunks ran %d times BEFORE in-flight InsertChunks drained", got)
+	}
+
+	// Allow the 2 in-flight InsertChunks workers to finish writing their delayed
+	// ghost chunks and return.
+	close(eng.allowInsertFinish)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("processClaim did not finish after in-flight writes returned")
+	}
+
+	if got := eng.deleteCalls.Load(); got == 0 {
+		t.Fatal("expected exact kb_id fallback DeleteChunks sweep to run after drain")
+	}
+	if got := eng.activeAtDelete.Load(); got != 0 {
+		t.Fatalf("active InsertChunks at DeleteChunks time = %d, want 0", got)
+	}
+	if got := eng.insertCalls.Load(); got != 2 {
+		t.Fatalf("InsertChunks calls = %d, want 2 (queued 3rd shard must be evicted)", got)
+	}
+	if got := eng.countForKB("kb-drain"); got != 0 {
+		t.Fatalf("ghost rows for deleted kb-drain survived after drain+purge: count=%d", got)
+	}
+	if got := eng.countForKB("kb-sibling"); got != 1 {
+		t.Fatalf("sibling dataset rows were damaged: count=%d, want 1", got)
+	}
+	assertCompileTablesZero(t, db, "kb-drain")
+	assertNoRunningDatasetLogs(t, db, "kb-drain")
 }

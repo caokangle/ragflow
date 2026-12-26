@@ -18,6 +18,7 @@ package knowledge_compile
 import (
 	"context"
 	"runtime"
+	"time"
 
 	"ragflow/internal/common"
 	"ragflow/internal/ingestion/knowledge_compile/fairpool"
@@ -29,7 +30,10 @@ import (
 // knowledge_compiler wiring) can pass plain []func() error slices without a cast.
 type CompilerJob = func() error
 
-const defaultMinEmbedConcurrency = 8
+const (
+	defaultMinEmbedConcurrency = 8
+	defaultWriteDrainTimeout   = 15 * time.Second
+)
 
 // compilerPool is the process-wide bounded fair scheduler that drives cross-doc
 // LLM and docengine concurrency for knowledge compilation. Per-document
@@ -120,6 +124,14 @@ func SetCompilerConcurrency(n int) {
 // cancellation immediately evicts still-queued tasks and returns ctx.Err().
 func runCompilerJobs(ctx context.Context, jobs []CompilerJob) error {
 	return compilerPool.RunBatch(ctx, jobs)
+}
+
+// runCompilerWriteJobs submits engine-write jobs to compilerPool and, on ctx
+// cancellation, immediately evicts queued jobs while waiting up to
+// defaultWriteDrainTimeout for already-started in-flight writes to return so
+// a subsequent DeleteChunks({kb_id}) sweep always runs after the last write.
+func runCompilerWriteJobs(ctx context.Context, jobs []CompilerJob) error {
+	return compilerPool.RunBatchWaitInFlight(ctx, jobs, defaultWriteDrainTimeout)
 }
 
 // SubmitCompilerJob runs a single job on the global LLM fair scheduler and

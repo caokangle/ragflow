@@ -667,20 +667,47 @@ func (data *userDeletionData) deleteDatabaseRows(ctx context.Context, tx *gorm.D
 			return fmt.Errorf("update dataset counters: %w", err)
 		}
 	}
-	if err := removeIDs("knowledge compile records", &entity.KnowledgeCompileDataset{}, "dataset_id", data.datasetIDs); err != nil {
+	// Follow the global lock order knowledgebase -> all knowledge_compile_docs ->
+	// all inflight/backlog/wiki_document_dirty so concurrent scheduler
+	// Publish/Claim/Ack and DeleteDatasetTx transactions cannot form a deadlock
+	// cycle even under MySQL REPEATABLE READ.
+	compileDatasetIDs := append([]string(nil), data.datasetIDs...)
+	if owner != "" {
+		var tenantCompileDatasetIDs []string
+		if err := tx.WithContext(ctx).Model(&entity.KnowledgeCompileDataset{}).
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("tenant_id = ?", owner).
+			Order("dataset_id").
+			Pluck("dataset_id", &tenantCompileDatasetIDs).Error; err != nil {
+			return fmt.Errorf("load tenant knowledge compile datasets: %w", err)
+		}
+		compileDatasetIDs = append(compileDatasetIDs, tenantCompileDatasetIDs...)
+	}
+	compileDatasetIDs = common.DeduplicateSorted(compileDatasetIDs)
+	if err := removeIDs("knowledge compile records", &entity.KnowledgeCompileDataset{}, "dataset_id", compileDatasetIDs); err != nil {
 		return err
 	}
-	if err := removeIDs("knowledge compile inflight records", &entity.KnowledgeCompileInflight{}, "dataset_id", data.datasetIDs); err != nil {
+	if owner != "" {
+		if _, err := remove("knowledge compile records", &entity.KnowledgeCompileDataset{}, "tenant_id = ?", owner); err != nil {
+			return err
+		}
+	}
+	if err := removeIDs("knowledge compile inflight records", &entity.KnowledgeCompileInflight{}, "dataset_id", compileDatasetIDs); err != nil {
 		return err
 	}
-	if err := removeIDs("knowledge compile backlog records", &entity.KnowledgeCompileBacklog{}, "dataset_id", data.datasetIDs); err != nil {
+	if err := removeIDs("knowledge compile backlog records", &entity.KnowledgeCompileBacklog{}, "dataset_id", compileDatasetIDs); err != nil {
 		return err
 	}
 	if err := removeIDs("wiki document records", &entity.WikiDocumentDirty{}, "document_id", data.documentIDs); err != nil {
 		return err
 	}
-	if err := removeIDs("wiki document records", &entity.WikiDocumentDirty{}, "dataset_id", data.datasetIDs); err != nil {
+	if err := removeIDs("wiki document records", &entity.WikiDocumentDirty{}, "dataset_id", compileDatasetIDs); err != nil {
 		return err
+	}
+	if owner != "" {
+		if _, err := remove("wiki document records", &entity.WikiDocumentDirty{}, "tenant_id = ?", owner); err != nil {
+			return err
+		}
 	}
 	if err := removeIDs("models", &entity.TenantModel{}, "id", modelIDs); err != nil {
 		return err
@@ -692,28 +719,6 @@ func (data *userDeletionData) deleteDatabaseRows(ctx context.Context, tx *gorm.D
 		return err
 	}
 	if owner != "" {
-		// Clean up orphaned compile rows in the same lock order as live datasets:
-		// lock and delete knowledge_compile_docs before inflight/backlog/wiki_document_dirty.
-		var orphanCompileDatasetIDs []string
-		if err := tx.WithContext(ctx).Model(&entity.KnowledgeCompileDataset{}).
-			Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("tenant_id = ?", owner).
-			Order("dataset_id").
-			Pluck("dataset_id", &orphanCompileDatasetIDs).Error; err != nil {
-			return fmt.Errorf("load tenant knowledge compile datasets: %w", err)
-		}
-		if _, err := remove("knowledge compile records", &entity.KnowledgeCompileDataset{}, "tenant_id = ?", owner); err != nil {
-			return err
-		}
-		if err := removeIDs("knowledge compile inflight records", &entity.KnowledgeCompileInflight{}, "dataset_id", orphanCompileDatasetIDs); err != nil {
-			return err
-		}
-		if err := removeIDs("knowledge compile backlog records", &entity.KnowledgeCompileBacklog{}, "dataset_id", orphanCompileDatasetIDs); err != nil {
-			return err
-		}
-		if _, err := remove("wiki document records", &entity.WikiDocumentDirty{}, "tenant_id = ?", owner); err != nil {
-			return err
-		}
 		for _, item := range []struct {
 			label string
 			model interface{}
