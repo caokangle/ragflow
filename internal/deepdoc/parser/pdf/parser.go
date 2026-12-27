@@ -298,27 +298,18 @@ func (p *Parser) processPageWithRenderer(ctx context.Context, engine pdf.PDFEngi
 	}
 }
 
-const (
-	// minElectronicOCRSkipChars is the minimum number of usable non-whitespace
-	// embedded runes required before a page can safely bypass full-page
-	// OCRDetect. Keeps OCRDetect active on scanned pages carrying short
-	// electronic headers, footers, or watermarks.
-	minElectronicOCRSkipChars = 64
+// minElectronicOCRSkipChars is the minimum number of usable non-whitespace
+// embedded runes required before a page can safely bypass full-page
+// OCRDetect. Keeps OCRDetect active on scanned pages carrying short
+// electronic headers, footers, or watermarks.
+const minElectronicOCRSkipChars = 64
 
-	// maxElectronicOCRSkipImageObjRatio / SumRatio cap the raster-image area
-	// allowed on a page that skips OCRDetect (only tiny header logos / icons
-	// < 1.5% of page area). Any page with a scan background, screenshot, or
-	// embedded figure >= 1.5% runs full OCRDetect so embedded text is never lost.
-	maxElectronicOCRSkipImageObjRatio = 0.015
-	maxElectronicOCRSkipImageSumRatio = 0.015
-)
-
-// skipElectronicOCRDetect reports whether pure electronic text pages with clean
-// embedded characters and no body-level raster images should bypass full-page
-// OCRDetect and construct text boxes directly via layout.CharsToBoxes. Defaults
-// to true; disabled when RAGFLOW_DEEPDOC_SKIP_ELECTRONIC_OCR_DETECT is "0",
-// "false", or "no" (case-insensitive). DLA, TSR, figure/equation VLM, and OCR
-// for scanned, mixed-image, sparse-header, or locally garbled pages remain active.
+// skipElectronicOCRDetect reports whether pure vector electronic text pages
+// with clean embedded characters and zero raster image objects should bypass
+// full-page OCRDetect and construct text boxes directly via layout.CharsToBoxes.
+// Defaults to true; disabled when RAGFLOW_DEEPDOC_SKIP_ELECTRONIC_OCR_DETECT is
+// "0", "false", or "no" (case-insensitive). DLA, TSR, figure/equation VLM, and
+// OCR for scanned, mixed-image, sparse-header, or locally garbled pages remain active.
 func skipElectronicOCRDetect() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("RAGFLOW_DEEPDOC_SKIP_ELECTRONIC_OCR_DETECT"))) {
 	case "0", "false", "no":
@@ -329,7 +320,8 @@ func skipElectronicOCRDetect() bool {
 }
 
 // canSkipElectronicOCRDetect verifies that chars form a substantial, strictly
-// clean electronic text layer with zero local garbled/PUA/replacement glyphs.
+// clean electronic text layer with zero local garbled/PUA/replacement glyphs
+// and zero subset-font garbled lines or spans (matching parser_ocr.go:676-682).
 func canSkipElectronicOCRDetect(chars []pdf.TextChar) bool {
 	if len(chars) == 0 {
 		return false
@@ -362,23 +354,90 @@ func canSkipElectronicOCRDetect(chars []pdf.TextChar) bool {
 		return false
 	}
 	fullText := textBuilder.String()
-	if util.PdfOxideUnmappedGarbled(fullText) {
+	if util.PdfOxideUnmappedGarbled(fullText) || util.IsGarbledText(fullText, 0.0001) {
 		return false
+	}
+
+	// Line-level and contiguous subset-font run checks (mirroring
+	// parser_ocr.go:676-682): if any single line or 5+ char subset-font span
+	// exhibits broken font encoding (e.g. "ABCDEF+" emitting "!!!!!###"), keep
+	// OCRDetect active so buildTextBoxes can patch that region via OCR.
+	for _, line := range lyt.GroupCharsToLines(chars, false) {
+		if len(line) == 0 {
+			continue
+		}
+		lineText := lyt.LineToTextBox(line).Text
+		if util.IsGarbledText(lineText, 0.1) {
+			return false
+		}
+		if lineText != "" && util.OcrCanRepresent(lineText) && util.IsGarbledByFontEncoding(line, 5) {
+			return false
+		}
+		if hasGarbledSubsetFontRun(line) {
+			return false
+		}
 	}
 	return true
 }
 
+func hasGarbledSubsetFontRun(line []pdf.TextChar) bool {
+	var run []pdf.TextChar
+	checkRun := func() bool {
+		if len(run) == 0 {
+			return false
+		}
+		var b strings.Builder
+		nonSpace := 0
+		for _, c := range run {
+			b.WriteString(c.Text)
+			for _, r := range c.Text {
+				if !unicode.IsSpace(r) {
+					nonSpace++
+				}
+			}
+		}
+		if nonSpace < 5 {
+			return false
+		}
+		txt := b.String()
+		if !util.OcrCanRepresent(txt) {
+			return false
+		}
+		// Expand multi-rune TextChar items into single-rune entries so
+		// util.IsGarbledByFontEncoding's len(chars) >= 5 threshold evaluates
+		// accurately whether chars arrived per-glyph or per-word.
+		expanded := make([]pdf.TextChar, 0, nonSpace)
+		for _, c := range run {
+			for _, r := range c.Text {
+				if unicode.IsSpace(r) {
+					continue
+				}
+				expanded = append(expanded, pdf.TextChar{Text: string(r), FontName: c.FontName})
+			}
+		}
+		return util.IsGarbledByFontEncoding(expanded, 5)
+	}
+	for _, c := range line {
+		if util.HasSubsetFontPrefix(c.FontName) {
+			run = append(run, c)
+			continue
+		}
+		if checkRun() {
+			return true
+		}
+		run = run[:0]
+	}
+	return checkRun()
+}
+
 // pageSafeToSkipElectronicOCR requires BOTH a strictly clean, dense embedded
-// text layer AND verified absence of body-level raster images (< 1.5% area).
+// text layer AND verified zero raster image objects on the page.
 func pageSafeToSkipElectronicOCR(engine pdf.PDFEngine, renderer PageRenderer, pg int, chars []pdf.TextChar) bool {
 	if !canSkipElectronicOCRDetect(chars) {
 		return false
 	}
-	maxObjRatio, totalRatio, ok := inspectPageImageCoverage(engine, renderer, pg)
-	if !ok {
-		return false
-	}
-	if maxObjRatio >= maxElectronicOCRSkipImageObjRatio || totalRatio >= maxElectronicOCRSkipImageSumRatio {
+	hasImage, ok := inspectPageHasRasterImage(engine, renderer, pg)
+	if !ok || hasImage {
 		return false
 	}
 	return true

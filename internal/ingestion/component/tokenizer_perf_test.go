@@ -119,17 +119,20 @@ func TestTokenizer_EncodesAllRowsIncludingCompileKwdWithTitleBlendingAndSingleBa
 		t.Fatalf("Invoke: %v", err)
 	}
 
-	// Title + all 3 chunks (including compile_kwd row) fit in 1 merged batch.
-	if len(emb.calls) != 1 {
-		t.Fatalf("Encode calls = %d, want 1: %#v", len(emb.calls), emb.calls)
+	// 1 separate title call + 1 content batch covering all 3 chunks (including compile_kwd row).
+	if len(emb.calls) != 2 {
+		t.Fatalf("Encode calls = %d, want 2 (1 title + 1 content batch): %#v", len(emb.calls), emb.calls)
 	}
-	wantInputs := []string{"report.pdf", "source one", graphText, "source two"}
-	if len(emb.calls[0]) != len(wantInputs) {
-		t.Fatalf("batch inputs = %#v, want %#v", emb.calls[0], wantInputs)
+	if len(emb.calls[0]) != 1 || emb.calls[0][0] != "report.pdf" {
+		t.Fatalf("title call inputs = %#v, want [report.pdf]", emb.calls[0])
+	}
+	wantInputs := []string{"source one", graphText, "source two"}
+	if len(emb.calls[1]) != len(wantInputs) {
+		t.Fatalf("content batch inputs = %#v, want %#v", emb.calls[1], wantInputs)
 	}
 	for i := range wantInputs {
-		if emb.calls[0][i] != wantInputs[i] {
-			t.Fatalf("batch input[%d] = %q, want %q", i, emb.calls[0][i], wantInputs[i])
+		if emb.calls[1][i] != wantInputs[i] {
+			t.Fatalf("content batch input[%d] = %q, want %q", i, emb.calls[1][i], wantInputs[i])
 		}
 	}
 
@@ -174,7 +177,7 @@ func TestTokenizer_ConcurrentBatchingPreservesOrderAndRespectsConcurrencyBound(t
 		t.Fatalf("NewTokenizerComponentWithResolver: %v", err)
 	}
 
-	const numChunks = 11 // +1 title = 12 inputs -> 6 batches of 2
+	const numChunks = 12 // 1 title call + 6 concurrent content batches of 2
 	chunks := make([]map[string]any, numChunks)
 	for i := 0; i < numChunks; i++ {
 		chunks[i] = map[string]any{"id": fmt.Sprintf("c-%d", i), "text": fmt.Sprintf("chunk-body-%02d", i)}
@@ -187,8 +190,8 @@ func TestTokenizer_ConcurrentBatchingPreservesOrderAndRespectsConcurrencyBound(t
 	if err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
-	if len(emb.calls) != 6 {
-		t.Fatalf("Encode calls = %d, want 6", len(emb.calls))
+	if len(emb.calls) != 7 {
+		t.Fatalf("Encode calls = %d, want 7 (1 title + 6 content batches)", len(emb.calls))
 	}
 	if got := emb.maxInFlight.Load(); got < 2 || got > 4 {
 		t.Fatalf("maxInFlight = %d, want in [2, 4]", got)

@@ -169,7 +169,9 @@ func (e *Engine) InsertChunksNoRefresh(ctx context.Context, chunks []map[string]
 
 // RefreshIndex explicitly refreshes all shards of baseName so any preceding
 // InsertChunksNoRefresh writes become immediately visible to subsequent search
-// and delete_by_query operations across every shard.
+// and delete_by_query operations across every shard. Returns an error on HTTP
+// error status (including 404 index_not_found) OR when _shards.failed > 0 so
+// normal write barriers never advance past a partial or missing-index refresh.
 func (e *Engine) RefreshIndex(ctx context.Context, baseName string, _ string) error {
 	if strings.TrimSpace(baseName) == "" {
 		return fmt.Errorf("index name cannot be empty")
@@ -182,11 +184,28 @@ func (e *Engine) RefreshIndex(ctx context.Context, baseName string, _ string) er
 		return fmt.Errorf("elasticsearch refresh index %s: %w", baseName, err)
 	}
 	defer res.Body.Close()
+	body, readErr := io.ReadAll(res.Body)
 	if res.IsError() {
 		if res.StatusCode == http.StatusNotFound {
-			return nil
+			return fmt.Errorf("elasticsearch refresh index %s: index_not_found_exception (404): %s", baseName, strings.TrimSpace(string(body)))
 		}
-		return fmt.Errorf("elasticsearch refresh index %s: status %s", baseName, res.Status())
+		return fmt.Errorf("elasticsearch refresh index %s: status %s: %s", baseName, res.Status(), strings.TrimSpace(string(body)))
+	}
+	if readErr != nil {
+		return fmt.Errorf("elasticsearch refresh index %s: read response: %w", baseName, readErr)
+	}
+	if len(bytes.TrimSpace(body)) > 0 {
+		var parsed struct {
+			Shards struct {
+				Failed int `json:"failed"`
+			} `json:"_shards"`
+		}
+		if uerr := json.Unmarshal(body, &parsed); uerr != nil {
+			return fmt.Errorf("elasticsearch refresh index %s: decode response: %w", baseName, uerr)
+		}
+		if parsed.Shards.Failed > 0 {
+			return fmt.Errorf("elasticsearch refresh index %s: %d shard(s) failed to refresh", baseName, parsed.Shards.Failed)
+		}
 	}
 	return nil
 }

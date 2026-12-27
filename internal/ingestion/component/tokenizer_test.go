@@ -224,8 +224,8 @@ func TestTokenizerComponent_Invoke_BatchedEmbedding(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
-	if got := stub.calls.Load(); got != 1 {
-		t.Errorf("embedder calls = %d, want 1 (title merged with single content batch)", got)
+	if got := stub.calls.Load(); got != 2 {
+		t.Errorf("embedder calls = %d, want 2 (title + single content batch)", got)
 	}
 }
 
@@ -710,21 +710,24 @@ func TestTokenizerComponent_Embedding_BatchesByConfiguredBatchSize(t *testing.T)
 	}); err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
-	if got := stub.calls.Load(); got != 3 {
-		t.Fatalf("embedder calls = %d, want 3 (title merged into first batch: 6 inputs / batch_size 2)", got)
+	if got := stub.calls.Load(); got != 4 {
+		t.Fatalf("embedder calls = %d, want 4 (1 title + 3 content batches)", got)
 	}
-	wantInputs := [][]string{{"doc.pdf", "one"}, {"two", "three"}, {"four", "five"}}
-	// Batches may execute concurrently, so compare as unordered sets of batches.
-	gotSet := make(map[string]int, len(stub.callInputs))
-	for _, batch := range stub.callInputs {
+	if len(stub.callInputs) != 4 || !reflect.DeepEqual(stub.callInputs[0], []string{"doc.pdf"}) {
+		t.Fatalf("first call inputs = %#v, want [doc.pdf]", stub.callInputs)
+	}
+	wantContentBatches := [][]string{{"one", "two"}, {"three", "four"}, {"five"}}
+	// Content batches may execute concurrently, so compare as unordered sets.
+	gotSet := make(map[string]int, len(stub.callInputs)-1)
+	for _, batch := range stub.callInputs[1:] {
 		gotSet[strings.Join(batch, "\x00")]++
 	}
-	wantSet := make(map[string]int, len(wantInputs))
-	for _, batch := range wantInputs {
+	wantSet := make(map[string]int, len(wantContentBatches))
+	for _, batch := range wantContentBatches {
 		wantSet[strings.Join(batch, "\x00")]++
 	}
 	if !reflect.DeepEqual(gotSet, wantSet) {
-		t.Fatalf("call inputs = %#v, want batches %#v", stub.callInputs, wantInputs)
+		t.Fatalf("content call inputs = %#v, want batches %#v", stub.callInputs[1:], wantContentBatches)
 	}
 }
 

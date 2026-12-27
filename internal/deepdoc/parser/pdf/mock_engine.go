@@ -13,18 +13,15 @@ type MockEngine struct {
 	RenderW             int
 	RenderH             int
 	RenderPageImageFunc func(pg int, dpi float64) (image.Image, error)
-	ImageCoverage       map[int][2]float64 // optional [maxObjRatio, totalRatio] per page
-	ImageCoverageErr    error
+	HasRasterImage      map[int]bool
+	RasterImageErr      error
 }
 
-func (m *MockEngine) PageImageCoverage(pg int) (float64, float64, error) {
-	if m.ImageCoverageErr != nil {
-		return 1, 1, m.ImageCoverageErr
+func (m *MockEngine) PageHasRasterImage(pg int) (bool, error) {
+	if m.RasterImageErr != nil {
+		return true, m.RasterImageErr
 	}
-	if cov, ok := m.ImageCoverage[pg]; ok {
-		return cov[0], cov[1], nil
-	}
-	return 0, 0, nil
+	return m.HasRasterImage[pg], nil
 }
 
 func (m *MockEngine) ExtractChars(pg int) ([]pdf.TextChar, error) {

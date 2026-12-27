@@ -137,6 +137,7 @@ func TestCropImageChunksZeroCandidatesNoDetail(t *testing.T) {
 }
 
 func TestCropImageChunksCancelledNoDetail(t *testing.T) {
+	t.Setenv("RAGFLOW_PDF_CROP_TEXT_CHUNKS", "true")
 	rec := &cropDetailRecorder{}
 	ctx, cancel := context.WithCancel(rec.context(t))
 	cancel()

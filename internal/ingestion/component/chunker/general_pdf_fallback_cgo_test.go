@@ -61,7 +61,7 @@ func TestGeneralChunkerPDFContinuesWhenStorageResolutionFails(t *testing.T) {
 		t.Fatalf("logs = %v, want PDF open warning", logs.All())
 	}
 	chunks := outputChunks(t, out)
-	if len(chunks) != 1 || chunks[0]["text"] != "body" {
-		t.Fatalf("chunks = %#v, want body chunk after crop fallback", chunks)
+	if len(chunks) != 2 || chunks[0]["text"] != "body" || chunks[1]["text"] != "figure caption" {
+		t.Fatalf("chunks = %#v, want body and captioned media chunks after crop fallback", chunks)
 	}
 }

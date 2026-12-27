@@ -63,11 +63,11 @@ func (r *pdfiumPageRenderer) RenderPage(pageNum int, dpi float64) (image.Image, 
 	return img, nil
 }
 
-func (r *pdfiumPageRenderer) PageImageCoverage(pageNum int) (float64, float64, error) {
+func (r *pdfiumPageRenderer) PageHasRasterImage(pageNum int) (bool, error) {
 	if r == nil || r.doc == nil {
-		return 1, 1, ErrNoPDFData
+		return true, ErrNoPDFData
 	}
-	return r.doc.PageImageCoverage(pageNum)
+	return r.doc.PageHasRasterImage(pageNum)
 }
 
 func (r *pdfiumPageRenderer) Close() error {
@@ -81,5 +81,5 @@ func (r *pdfiumPageRenderer) Close() error {
 func init() {
 	renderFn = pdfiumRender
 	openPageRendererFn = openPDFiumPageRenderer
-	pageImageCoverageBytesFn = pdfium.PageImageCoverage
+	pageHasRasterImageBytesFn = pdfium.PageHasRasterImage
 }

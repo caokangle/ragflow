@@ -156,7 +156,8 @@ func (e *Engine) InsertChunksNoRefresh(ctx context.Context, chunks []map[string]
 
 // RefreshIndex explicitly refreshes all shards of baseName so any preceding
 // InsertChunksNoRefresh writes become immediately visible to subsequent search
-// and delete_by_query operations across every shard.
+// and delete_by_query operations across every shard. Returns an error on HTTP
+// error status (including 404 index_not_found) OR when _shards.failed > 0.
 func (e *Engine) RefreshIndex(ctx context.Context, baseName string, _ string) error {
 	if strings.TrimSpace(baseName) == "" {
 		return fmt.Errorf("index name cannot be empty")
@@ -164,14 +165,14 @@ func (e *Engine) RefreshIndex(ctx context.Context, baseName string, _ string) er
 	if e.apiClient == nil {
 		return fmt.Errorf("opensearch api client is nil")
 	}
-	_, err := e.apiClient.Indices.Refresh(ctx, &opensearchapi.IndicesRefreshReq{
+	resp, err := e.apiClient.Indices.Refresh(ctx, &opensearchapi.IndicesRefreshReq{
 		Indices: []string{baseName},
 	})
 	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "index_not_found_exception") {
-			return nil
-		}
 		return fmt.Errorf("opensearch refresh index %s: %w", baseName, err)
+	}
+	if resp != nil && resp.Shards.Failed > 0 {
+		return fmt.Errorf("opensearch refresh index %s: %d shard(s) failed to refresh", baseName, resp.Shards.Failed)
 	}
 	return nil
 }

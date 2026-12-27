@@ -192,3 +192,97 @@ func TestStructureRun_DeferredBatchReembedEliminatesBatch1StormAndPreservesRelat
 		t.Fatalf("DuplicatesDropped = %d, want 10 (5 CoreEntity + 5 PeerEntity exact-name merges)", out.DuplicatesDropped)
 	}
 }
+
+type scriptableEmbedder struct {
+	mu      sync.Mutex
+	calls   [][]string
+	vecFunc func(text string) []float32
+}
+
+func (e *scriptableEmbedder) Encode(_ context.Context, texts []string) ([][]float32, error) {
+	e.mu.Lock()
+	e.calls = append(e.calls, append([]string(nil), texts...))
+	e.mu.Unlock()
+	out := make([][]float32, len(texts))
+	for i, t := range texts {
+		out[i] = e.vecFunc(t)
+	}
+	return out, nil
+}
+
+func (e *scriptableEmbedder) Dimensions() int { return 2 }
+
+type alwaysMergeChat struct {
+	mergeCalls int
+}
+
+func (c *alwaysMergeChat) Chat(_ context.Context, _ common.ChatRequest) (*common.ChatResponse, error) {
+	c.mergeCalls++
+	return &common.ChatResponse{
+		Content: `{"duplicated":true,"merged":{"name":"Alpha","type":"Concept","description":"merged with alias"}}`,
+	}, nil
+}
+
+func TestGroupedDeduper_FlushesDirtyEntitiesBeforeCrossNameCosineLookup(t *testing.T) {
+	// Scenario: A1 and A2 share the exact name "Alpha". After A1+A2 merge, the
+	// combined description moves Alpha's vector from [1, 0] to [0, 1]. Then a
+	// differently-named entity B ("AlphaAlias") arrives with vector [0, 1].
+	// Flushing dirty vectors BEFORE B's cosine lookup guarantees B sees the
+	// fresh [0, 1] vector (cosine = 1.0 >= 0.99) and triggers mergePair —
+	// 100% mathematically equivalent to baseline eager re-embedding.
+	emb := &scriptableEmbedder{
+		vecFunc: func(text string) []float32 {
+			if strings.Contains(text, "second detail") {
+				return []float32{0, 1}
+			}
+			return []float32{1, 0}
+		},
+	}
+	chat := &alwaysMergeChat{}
+	decider := NewLLMMergeDecider(chat, "llm-1", emb, 0.99)
+	decider.SetDeferExactNameReembed(true)
+	deduper := NewGroupedDeduper(decider)
+
+	a1 := common.Product{
+		ID:      "e-a1",
+		Content: `{"name":"Alpha","type":"Concept","description":"first detail"}`,
+		Vector:  []float32{1, 0},
+		Meta:    map[string]any{"kind": "entity", "name": "Alpha", "source_chunk_ids": []string{"c1"}},
+	}
+	a2 := common.Product{
+		ID:      "e-a2",
+		Content: `{"name":"Alpha","type":"Concept","description":"second detail"}`,
+		Vector:  []float32{0, 1},
+		Meta:    map[string]any{"kind": "entity", "name": "Alpha", "source_chunk_ids": []string{"c2"}},
+	}
+	b := common.Product{
+		ID:      "e-b",
+		Content: `{"name":"AlphaAlias","type":"Concept","description":"alias description"}`,
+		Vector:  []float32{0, 1},
+		Meta:    map[string]any{"kind": "entity", "name": "AlphaAlias", "source_chunk_ids": []string{"c3"}},
+	}
+
+	if err := deduper.Add(context.Background(), a1); err != nil {
+		t.Fatal(err)
+	}
+	if err := deduper.Add(context.Background(), a2); err != nil {
+		t.Fatal(err)
+	}
+	// A1+A2 exact-name merge must be deferred (0 Encode calls yet).
+	if len(emb.calls) != 0 {
+		t.Fatalf("expected 0 Encode calls during exact-name merge, got %d", len(emb.calls))
+	}
+	if !decider.HasPendingReembeds() {
+		t.Fatal("expected pending dirty entity after exact-name merge")
+	}
+	// Adding cross-name entity B must flush A1+A2 FIRST, so cosine matches [0,1] == [0,1].
+	if err := deduper.Add(context.Background(), b); err != nil {
+		t.Fatal(err)
+	}
+	if chat.mergeCalls != 1 {
+		t.Fatalf("mergeCalls = %d, want 1 (cross-name entity B must see flushed post-merge vector of Alpha)", chat.mergeCalls)
+	}
+	if got := len(deduper.Rows()); got != 1 {
+		t.Fatalf("surviving rows = %d, want 1 after Alpha+AlphaAlias merge", got)
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/opensearch-project/opensearch-go/v4"
+	"github.com/opensearch-project/opensearch-go/v4/opensearchapi"
 )
 
 const bulkOKBody = `{"took":1,"errors":false,"items":[{"index":{"_index":"ragflow_tenant","_id":"c1","status":201}}]}`
@@ -81,5 +82,42 @@ func TestInsertChunksNoRefreshOmitsRefreshParam(t *testing.T) {
 	}
 	if refresh[0] != "" {
 		t.Fatalf("refresh param = %q, want it omitted so the index decides", refresh[0])
+	}
+}
+
+func TestRefreshIndex_ErrorsOn404AndShardFailures(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  int
+		body    string
+		wantErr bool
+	}{
+		{"ok zero failed shards", http.StatusOK, `{"_shards":{"total":2,"successful":2,"failed":0}}`, false},
+		{"shard refresh failure returns error", http.StatusOK, `{"_shards":{"total":2,"successful":1,"failed":1}}`, true},
+		{"404 index not found returns error", http.StatusNotFound, `{"error":{"type":"index_not_found_exception"}}`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(server.Close)
+			apiClient, err := opensearchapi.NewClient(opensearchapi.Config{
+				Client: opensearch.Config{Addresses: []string{server.URL}, DisableRetry: true},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			eng := &Engine{apiClient: apiClient}
+			err = eng.RefreshIndex(t.Context(), "ragflow_tenant", "kb-1")
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error for %s: %v", tc.name, err)
+			}
+		})
 	}
 }

@@ -163,6 +163,14 @@ func (d *LLMMergeDecider) SetDeferExactNameReembed(deferReembed bool) {
 	d.deferExactNameReembed = deferReembed
 }
 
+// HasPendingReembeds reports whether any surviving entity awaits deferred
+// re-embedding after an exact-name merge.
+func (d *LLMMergeDecider) HasPendingReembeds() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.pendingReembedIDs) > 0
+}
+
 // TakePendingReembedIDs returns and clears the IDs of surviving entities whose
 // content was updated by deferred exact-name merges and need final vectors.
 func (d *LLMMergeDecider) TakePendingReembedIDs() map[string]struct{} {
@@ -952,6 +960,14 @@ func (g *GroupedDeduper) Add(ctx context.Context, row common.Product) error {
 				store.MergeSourceChunkIDs(candidateID, common.MetaStringSlice(row.Meta, "source_chunk_ids"))
 			}
 		} else {
+			// Before running a cross-name cosine similarity scan against MemStore,
+			// flush any dirty vectors accumulated from prior exact-name merges so
+			// cosine scoring matches baseline row-by-row dedup 100% exactly.
+			if dec, ok := g.decider.(*LLMMergeDecider); ok && dec != nil && dec.HasPendingReembeds() {
+				if err = g.FlushPendingReembeds(ctx, dec.Embed); err != nil {
+					return err
+				}
+			}
 			var stats MergeStats
 			stats, err = MergeIntoStore(ctx, store, g.decider, []common.Product{row})
 			candidateID = stats.survivorID

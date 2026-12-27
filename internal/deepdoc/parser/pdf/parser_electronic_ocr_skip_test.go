@@ -67,7 +67,7 @@ func TestSkipElectronicOCRDetect_EnvValues(t *testing.T) {
 }
 
 func TestProcessPage_SkipElectronicOCRDetectToggle(t *testing.T) {
-	// Dense, strictly clean multi-line electronic page (>= 64 usable non-space runes).
+	// Dense, strictly clean multi-line pure-vector electronic page (>= 64 usable non-space runes).
 	cleanChars := []pdf.TextChar{
 		{X0: 100, X1: 240, Top: 220, Bottom: 235, Text: "QuarterlyFinancial", PageNumber: 0},
 		{X0: 250, X1: 390, Top: 220, Bottom: 235, Text: "SummaryReportCell", PageNumber: 0},
@@ -120,123 +120,120 @@ func TestProcessPage_SkipElectronicOCRDetectToggle(t *testing.T) {
 		}
 	})
 
-	t.Run("default unset skips OCRDetect on pure vector electronic page (and tiny logo < 1.5%) while keeping DLA and TSR", func(t *testing.T) {
+	t.Run("default unset skips OCRDetect on pure zero-image electronic page while keeping DLA and TSR", func(t *testing.T) {
 		t.Setenv("RAGFLOW_DEEPDOC_SKIP_ELECTRONIC_OCR_DETECT", "")
-		for _, tc := range []struct {
-			name     string
-			coverage map[int][2]float64
-		}{
-			{"zero images", nil},
-			{"tiny header logo 0.5%", map[int][2]float64{0: {0.005, 0.005}}},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				eng := &MockEngine{
-					NumPages:      1,
-					RenderW:       2000,
-					RenderH:       3000,
-					Chars:         map[int][]pdf.TextChar{0: append([]pdf.TextChar(nil), cleanChars...)},
-					ImageCoverage: tc.coverage,
-				}
-				analyzer := &countingDocAnalyzer{
-					MockDocAnalyzer: &MockDocAnalyzer{
-						Healthy:    true,
-						DLARegions: tableRegions,
-						TSRCells:   tsrCells,
-						OCRBoxes:   ocrBoxes,
-						OCRTexts:   []pdf.OCRText{{Text: "OCR", Confidence: 0.95}},
-					},
-				}
-				p := NewParser(pdf.DefaultParserConfig())
-				res := p.processPage(t.Context(), eng, 0, analyzer, NewTableBuilderFor(analyzer))
-				if analyzer.ocrDetectCalls.Load() != 0 {
-					t.Fatalf("ocrDetectCalls = %d, want 0 by default on pure electronic page", analyzer.ocrDetectCalls.Load())
-				}
-				if analyzer.ocrRecognizeCalls.Load() != 0 {
-					t.Fatalf("ocrRecognizeCalls = %d, want 0", analyzer.ocrRecognizeCalls.Load())
-				}
-				if analyzer.dlaCalls.Load() != 1 {
-					t.Fatalf("dlaCalls = %d, want 1 (DLA must stay active)", analyzer.dlaCalls.Load())
-				}
-				if analyzer.tsrCalls.Load() != 1 {
-					t.Fatalf("tsrCalls = %d, want 1 (TSR must stay active)", analyzer.tsrCalls.Load())
-				}
-				if res.OCRUsed {
-					t.Fatal("expected OCRUsed=false when OCRDetect is skipped")
-				}
-				if len(res.Boxes) == 0 {
-					t.Fatal("expected CharsToBoxes to produce non-empty boxes")
-				}
-				for i, b := range res.Boxes {
-					if b.IsOCR {
-						t.Errorf("box[%d].IsOCR = true, want false on CharsToBoxes path", i)
-					}
-				}
-				if len(res.Tables) != 1 {
-					t.Fatalf("tables = %d, want 1 (TSR table extraction must remain intact)", len(res.Tables))
-				}
-			})
+		eng := &MockEngine{
+			NumPages:       1,
+			RenderW:        2000,
+			RenderH:        3000,
+			Chars:          map[int][]pdf.TextChar{0: append([]pdf.TextChar(nil), cleanChars...)},
+			HasRasterImage: map[int]bool{0: false},
+		}
+		analyzer := &countingDocAnalyzer{
+			MockDocAnalyzer: &MockDocAnalyzer{
+				Healthy:    true,
+				DLARegions: tableRegions,
+				TSRCells:   tsrCells,
+				OCRBoxes:   ocrBoxes,
+				OCRTexts:   []pdf.OCRText{{Text: "OCR", Confidence: 0.95}},
+			},
+		}
+		p := NewParser(pdf.DefaultParserConfig())
+		res := p.processPage(t.Context(), eng, 0, analyzer, NewTableBuilderFor(analyzer))
+		if analyzer.ocrDetectCalls.Load() != 0 {
+			t.Fatalf("ocrDetectCalls = %d, want 0 by default on pure zero-image electronic page", analyzer.ocrDetectCalls.Load())
+		}
+		if analyzer.ocrRecognizeCalls.Load() != 0 {
+			t.Fatalf("ocrRecognizeCalls = %d, want 0", analyzer.ocrRecognizeCalls.Load())
+		}
+		if analyzer.dlaCalls.Load() != 1 {
+			t.Fatalf("dlaCalls = %d, want 1 (DLA must stay active)", analyzer.dlaCalls.Load())
+		}
+		if analyzer.tsrCalls.Load() != 1 {
+			t.Fatalf("tsrCalls = %d, want 1 (TSR must stay active)", analyzer.tsrCalls.Load())
+		}
+		if res.OCRUsed {
+			t.Fatal("expected OCRUsed=false when OCRDetect is skipped")
+		}
+		if len(res.Boxes) == 0 {
+			t.Fatal("expected CharsToBoxes to produce non-empty boxes")
+		}
+		for i, b := range res.Boxes {
+			if b.IsOCR {
+				t.Errorf("box[%d].IsOCR = true, want false on CharsToBoxes path", i)
+			}
+		}
+		if len(res.Tables) != 1 {
+			t.Fatalf("tables = %d, want 1 (TSR table extraction must remain intact)", len(res.Tables))
 		}
 	})
 
-	t.Run("default NEVER skips OCRDetect on watermark-scanned, mixed-image, locally-garbled, or unverified pages", func(t *testing.T) {
+	t.Run("default NEVER skips OCRDetect on raster-image, subset-font-garbled, CID, locally-garbled, or unverified pages", func(t *testing.T) {
 		t.Setenv("RAGFLOW_DEEPDOC_SKIP_ELECTRONIC_OCR_DETECT", "")
 
-		// 1) 20-char electronic header/watermark over a full-page scanned image
 		watermarkHeader := []pdf.TextChar{
 			{X0: 50, X1: 250, Top: 10, Bottom: 22, Text: "CONFIDENTIAL-HEADER1", PageNumber: 0},
 		}
-		// 2) Dense electronic text + local PUA garbled line (~5% ratio, well below 30% page threshold)
-		localGarbled := append(append([]pdf.TextChar(nil), cleanChars...), pdf.TextChar{
+		localPUA := append(append([]pdf.TextChar(nil), cleanChars...), pdf.TextChar{
 			X0: 100, X1: 160, Top: 300, Bottom: 315, Text: "\uE001\uE002\uE003", PageNumber: 0,
 		})
-		// 3) Dense electronic text + Unicode replacement character
 		localReplacement := append(append([]pdf.TextChar(nil), cleanChars...), pdf.TextChar{
 			X0: 100, X1: 160, Top: 300, Bottom: 315, Text: "formula\uFFFDvalue", PageNumber: 0,
 		})
+		localCID := append(append([]pdf.TextChar(nil), cleanChars...), pdf.TextChar{
+			X0: 100, X1: 180, Top: 300, Bottom: 315, Text: "label (cid:123)", PageNumber: 0,
+		})
+		// Subset-font broken encoding run ("ABCDEF+" emitting punctuation) mixed into an otherwise clean page.
+		localSubsetGarbled := append(append([]pdf.TextChar(nil), cleanChars...), pdf.TextChar{
+			X0: 100, X1: 180, Top: 300, Bottom: 315, Text: "!!!!!$$$???", FontName: "ABCDEF+BrokenFont", PageNumber: 0,
+		})
 
 		for _, tc := range []struct {
-			name        string
-			chars       []pdf.TextChar
-			coverage    map[int][2]float64
-			coverageErr error
+			name     string
+			chars    []pdf.TextChar
+			hasImage bool
+			imgErr   error
 		}{
 			{
-				name:     "20-char electronic header + full-page scan image",
+				name:     "20-char electronic header + raster scan image",
 				chars:    watermarkHeader,
-				coverage: map[int][2]float64{0: {0.95, 0.95}},
+				hasImage: true,
 			},
 			{
-				name:     "dense electronic text + embedded screenshot/flowchart image (8%)",
+				name:     "dense electronic text + any raster image object",
 				chars:    cleanChars,
-				coverage: map[int][2]float64{0: {0.08, 0.08}},
-			},
-			{
-				name:     "dense electronic text + multiple small images summing >= 1.5%",
-				chars:    cleanChars,
-				coverage: map[int][2]float64{0: {0.01, 0.02}},
+				hasImage: true,
 			},
 			{
 				name:  "dense electronic text + local PUA garbled line",
-				chars: localGarbled,
+				chars: localPUA,
 			},
 			{
 				name:  "dense electronic text + Unicode replacement char",
 				chars: localReplacement,
 			},
 			{
-				name:        "image coverage inspection error fails safe to OCRDetect",
-				chars:       cleanChars,
-				coverageErr: errors.New("pdfium unavailable"),
+				name:  "dense electronic text + CID placeholder",
+				chars: localCID,
+			},
+			{
+				name:  "dense electronic text + subset-font garbled punctuation span",
+				chars: localSubsetGarbled,
+			},
+			{
+				name:   "raster image inspection error fails safe to OCRDetect",
+				chars:  cleanChars,
+				imgErr: errors.New("pdfium unavailable"),
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				eng := &MockEngine{
-					NumPages:         1,
-					RenderW:          2000,
-					RenderH:          3000,
-					Chars:            map[int][]pdf.TextChar{0: tc.chars},
-					ImageCoverage:    tc.coverage,
-					ImageCoverageErr: tc.coverageErr,
+					NumPages:       1,
+					RenderW:        2000,
+					RenderH:        3000,
+					Chars:          map[int][]pdf.TextChar{0: tc.chars},
+					HasRasterImage: map[int]bool{0: tc.hasImage},
+					RasterImageErr: tc.imgErr,
 				}
 				analyzer := &countingDocAnalyzer{
 					MockDocAnalyzer: &MockDocAnalyzer{

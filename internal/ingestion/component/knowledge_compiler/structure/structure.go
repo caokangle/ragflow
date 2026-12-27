@@ -286,9 +286,6 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	if err := deduper.RewriteRelations(ctx, decider.Aliases(), deps.Embed); err != nil {
 		return common.Outputs{}, err
 	}
-	if err := deduper.FlushPendingReembeds(ctx, deps.Embed); err != nil {
-		return common.Outputs{}, err
-	}
 	remainingWindow.Sub(2, 4).Report(ctx, 1)
 	stats := deduper.Stats()
 	prods := filterSelfLoopRelations(deduper.Rows())

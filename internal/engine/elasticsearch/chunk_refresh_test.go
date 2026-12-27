@@ -81,3 +81,40 @@ func TestInsertChunksNoRefreshOmitsRefreshParam(t *testing.T) {
 		t.Fatalf("refresh param = %q, want it omitted so the index decides", refresh[0])
 	}
 }
+
+func TestRefreshIndex_ErrorsOn404AndShardFailures(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  int
+		body    string
+		wantErr bool
+	}{
+		{"ok zero failed shards", http.StatusOK, `{"_shards":{"total":2,"successful":2,"failed":0}}`, false},
+		{"shard refresh failure returns error", http.StatusOK, `{"_shards":{"total":2,"successful":1,"failed":1}}`, true},
+		{"404 index not found returns error", http.StatusNotFound, `{"error":{"type":"index_not_found_exception"}}`, true},
+		{"500 server error returns error", http.StatusInternalServerError, `{"error":"boom"}`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Elastic-Product", "Elasticsearch")
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(server.Close)
+			client, err := elasticsearch.NewClient(elasticsearch.Config{Addresses: []string{server.URL}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			eng := &Engine{client: client}
+			err = eng.RefreshIndex(t.Context(), "ragflow_tenant", "kb-1")
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error for %s: %v", tc.name, err)
+			}
+		})
+	}
+}

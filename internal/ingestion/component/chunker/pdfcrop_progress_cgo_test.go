@@ -105,6 +105,7 @@ func TestCropImageChunks_ZeroTasksReportsNothing(t *testing.T) {
 }
 
 func TestCropImageChunks_CancelledContextDoesNotReport(t *testing.T) {
+	t.Setenv("RAGFLOW_PDF_CROP_TEXT_CHUNKS", "true")
 	rec := &chunkFractionRecorder{}
 	ctx, cancel := context.WithCancel(rec.context(t, "Chunker:pdf"))
 	cancel() // Cancel context before invocation

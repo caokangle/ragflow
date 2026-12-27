@@ -185,22 +185,6 @@ func (e *embedder) Encode(ctx context.Context, texts []string) ([]componentpkg.E
 			e.recordUsage(cal, calKey, own, usage)
 			return distributeTokenCount(embeds, usage, own), nil
 		}
-		if len(texts) > 1 && isBatchSizeLimitErr(err) {
-			mid := len(texts) / 2
-			common.Warn("embedding batch rejected by provider size limit; splitting batch in half and retrying",
-				zap.String("model", derefString(mdl.ModelName)),
-				zap.Int("batch_size", len(texts)),
-				zap.Error(err))
-			left, lerr := e.Encode(ctx, texts[:mid])
-			if lerr != nil {
-				return nil, lerr
-			}
-			right, rerr := e.Encode(ctx, texts[mid:])
-			if rerr != nil {
-				return nil, rerr
-			}
-			return append(left, right...), nil
-		}
 		if !isOverLimitErr(err) {
 			return nil, err
 		}
@@ -524,35 +508,6 @@ func (e *embedder) encodeIsolating(ctx context.Context, texts []string, limiter 
 // package needs the same classification to drive its own shrink-and-retry, and one
 // definition is what keeps them from drifting apart.
 func isOverLimitErr(err error) bool { return tokenizer.IsOverLimitError(err) }
-
-// isBatchSizeLimitErr reports whether an embedding provider rejected the
-// request because too many inputs or too large a payload were sent in one
-// batch (HTTP 413, or HTTP 400 naming batch/input count limits), distinct from
-// per-input token-window rejections handled by isOverLimitErr.
-func isBatchSizeLimitErr(err error) bool {
-	if err == nil || isOverLimitErr(err) {
-		return false
-	}
-	var statusErr *models.APIStatusError
-	if errors.As(err, &statusErr) && statusErr.Status == http.StatusRequestEntityTooLarge {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	if code, ok := statusFromMessage(msg); ok {
-		if code == http.StatusRequestEntityTooLarge {
-			return true
-		}
-		if code != http.StatusBadRequest {
-			return false
-		}
-	}
-	return strings.Contains(msg, "request entity too large") ||
-		strings.Contains(msg, "payload too large") ||
-		strings.Contains(msg, "batch size") ||
-		strings.Contains(msg, "too many inputs") ||
-		strings.Contains(msg, "maximum number of inputs") ||
-		strings.Contains(msg, "max_batch_size")
-}
 
 // Retry policy for rate-limited embedding calls.
 //

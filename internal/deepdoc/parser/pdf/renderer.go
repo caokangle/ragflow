@@ -13,44 +13,42 @@ type PageRenderer interface {
 	Close() error
 }
 
-// PageImageCoverageInspector is an optional extension of PageRenderer or
-// PDFEngine reporting raster-image coverage on a 0-based page: maxObjRatio is
-// the largest single image object's fraction of page area and totalRatio is
-// the summed image-object fraction.
-type PageImageCoverageInspector interface {
-	PageImageCoverage(pageNum int) (maxObjRatio, totalRatio float64, err error)
+// PageRasterImageInspector is an optional extension of PageRenderer or
+// PDFEngine reporting whether a 0-based page contains any raster image object.
+type PageRasterImageInspector interface {
+	PageHasRasterImage(pageNum int) (bool, error)
 }
 
-// pageImageCoverageBytesFn is wired by renderer_pdfium.go under CGO builds so
+// pageHasRasterImageBytesFn is wired by renderer_pdfium.go under CGO builds so
 // callers without an open pdfiumPageRenderer can still inspect page images.
-var pageImageCoverageBytesFn func(pdfData []byte, pageNum int) (float64, float64, error)
+var pageHasRasterImageBytesFn func(pdfData []byte, pageNum int) (bool, error)
 
-// inspectPageImageCoverage returns raster-image coverage ratios for pageNum.
-// ok is false when image presence cannot be verified (missing inspector or
-// error), in which case callers must conservatively assume images may exist.
-func inspectPageImageCoverage(engine pdf.PDFEngine, renderer PageRenderer, pageNum int) (maxObjRatio, totalRatio float64, ok bool) {
-	if insp, has := renderer.(PageImageCoverageInspector); has {
-		maxR, totR, err := insp.PageImageCoverage(pageNum)
+// inspectPageHasRasterImage reports whether pageNum contains any raster image
+// object. ok is false when image absence cannot be verified (missing inspector
+// or error), in which case callers must conservatively assume images exist.
+func inspectPageHasRasterImage(engine pdf.PDFEngine, renderer PageRenderer, pageNum int) (hasImage bool, ok bool) {
+	if insp, has := renderer.(PageRasterImageInspector); has {
+		found, err := insp.PageHasRasterImage(pageNum)
 		if err != nil {
-			return 1, 1, false
+			return true, false
 		}
-		return maxR, totR, true
+		return found, true
 	}
-	if insp, has := engine.(PageImageCoverageInspector); has {
-		maxR, totR, err := insp.PageImageCoverage(pageNum)
+	if insp, has := engine.(PageRasterImageInspector); has {
+		found, err := insp.PageHasRasterImage(pageNum)
 		if err != nil {
-			return 1, 1, false
+			return true, false
 		}
-		return maxR, totR, true
+		return found, true
 	}
-	if engine != nil && len(engine.RawData()) > 0 && pageImageCoverageBytesFn != nil {
-		maxR, totR, err := pageImageCoverageBytesFn(engine.RawData(), pageNum)
+	if engine != nil && len(engine.RawData()) > 0 && pageHasRasterImageBytesFn != nil {
+		found, err := pageHasRasterImageBytesFn(engine.RawData(), pageNum)
 		if err != nil {
-			return 1, 1, false
+			return true, false
 		}
-		return maxR, totR, true
+		return found, true
 	}
-	return 1, 1, false
+	return true, false
 }
 
 // renderFn is the active page-rendering function.  It defaults to

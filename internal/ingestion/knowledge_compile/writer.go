@@ -671,7 +671,7 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 		}
 		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeCleanupRefreshTimeout)
 		defer cancel()
-		if rerr := refreshIndex(refreshCtx, eng, baseName, kb); rerr != nil {
+		if rerr := refreshIndex(refreshCtx, eng, baseName, kb); rerr != nil && !isIndexNotFoundError(rerr) {
 			common.Warn("knowledge_compile: cleanup index refresh failed after WriteMergedStructure error",
 				zap.String("index", baseName), zap.String("kb_id", kb), zap.Error(rerr))
 		}
@@ -717,12 +717,13 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 		if err := refreshIndex(ctx, eng, baseName, kb); err != nil {
 			return fmt.Errorf("structure merge refresh index %s: %w", baseName, err)
 		}
-		cleanupRefreshNeeded = false
 	}
 
 	// Step 4: all data batches are visible across every shard and stale rows
 	// are removed. Write the kg_build_meta build-marker batch(es) last with
-	// refresh="wait_for".
+	// refresh="wait_for". Keep cleanupRefreshNeeded armed until kg_build_meta
+	// succeeds so a mid-marker failure/cancellation still triggers the
+	// background cleanup refresh barrier.
 	for start := 0; start < len(metaRows); start += writeMergedBatchSize {
 		end := start + writeMergedBatchSize
 		if end > len(metaRows) {
@@ -733,6 +734,7 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 			return err
 		}
 	}
+	cleanupRefreshNeeded = false
 
 	allRows := make([]map[string]interface{}, 0, len(dataRows)+len(metaRows))
 	allRows = append(allRows, dataRows...)
@@ -773,6 +775,19 @@ func refreshIndex(ctx context.Context, eng engine.DocEngine, baseName, datasetID
 		return refresher.RefreshIndex(ctx, baseName, datasetID)
 	}
 	return nil
+}
+
+// isIndexNotFoundError reports whether an error indicates the target index no
+// longer exists (only tolerated during abnormal cleanup refresh when the
+// dataset/tenant index has already been deleted).
+func isIndexNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "index_not_found_exception") ||
+		strings.Contains(msg, "index not found") ||
+		strings.Contains(msg, "(404)")
 }
 
 func mergeExistingStructureBuckets(ctx context.Context, eng engine.DocEngine, baseName, tenant, kb string, buckets []StructureBucket) ([]string, error) {
