@@ -37,6 +37,7 @@ func (r *chunkFractionRecorder) getFractions() []float64 {
 }
 
 func TestCropImageChunks_ReportsFractions(t *testing.T) {
+	t.Setenv("RAGFLOW_PDF_CROP_TEXT_CHUNKS", "true")
 	rec := &chunkFractionRecorder{}
 	ctx := rec.context(t, "Chunker:pdf")
 

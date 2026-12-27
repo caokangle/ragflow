@@ -134,13 +134,46 @@ type LLMMergeDecider struct {
 	SourceMember string
 	TargetMember string
 
-	mu      sync.Mutex
-	aliases map[string]string
+	// deferExactNameReembed delays re-embedding exact-name entity merges until
+	// GroupedDeduper.FlushPendingReembeds runs a single batched Encode pass.
+	// This keeps exact-name dedup order and relation semantics 100% identical
+	// while eliminating O(N) serial batch=1 embedding calls on frequent entities.
+	deferExactNameReembed bool
+
+	mu                sync.Mutex
+	aliases           map[string]string
+	pendingReembedIDs map[string]struct{}
 }
 
 // NewLLMMergeDecider constructs the decider used by the structure variant.
 func NewLLMMergeDecider(chat common.ChatInvoker, llmID string, embed common.Embedder, threshold float64) *LLMMergeDecider {
-	return &LLMMergeDecider{Chat: chat, LLMID: llmID, Embed: embed, Threshold: threshold, aliases: map[string]string{}}
+	return &LLMMergeDecider{
+		Chat:              chat,
+		LLMID:             llmID,
+		Embed:             embed,
+		Threshold:         threshold,
+		aliases:           map[string]string{},
+		pendingReembedIDs: map[string]struct{}{},
+	}
+}
+
+// SetDeferExactNameReembed configures whether exact-name entity merges defer
+// re-embedding until GroupedDeduper.FlushPendingReembeds is invoked.
+func (d *LLMMergeDecider) SetDeferExactNameReembed(deferReembed bool) {
+	d.deferExactNameReembed = deferReembed
+}
+
+// TakePendingReembedIDs returns and clears the IDs of surviving entities whose
+// content was updated by deferred exact-name merges and need final vectors.
+func (d *LLMMergeDecider) TakePendingReembedIDs() map[string]struct{} {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.pendingReembedIDs) == 0 {
+		return nil
+	}
+	out := d.pendingReembedIDs
+	d.pendingReembedIDs = map[string]struct{}{}
+	return out
 }
 
 // SetRelationMembers sets the configured source and target endpoint member
@@ -200,6 +233,10 @@ func (d *LLMMergeDecider) Decide(ctx context.Context, existing, incoming common.
 	// different types.
 	if sameEntityName(existing, incoming) {
 		merged := mergeEntitiesByName(existing, incoming)
+		if d.deferExactNameReembed {
+			replacement := d.buildDeferredReplacement(existing, incoming, merged)
+			return DecisionMerge, replacement, nil
+		}
 		replacement, err := d.BuildReplacement(ctx, existing, incoming, merged)
 		if err != nil {
 			return DecisionKeepBoth, common.Product{}, err
@@ -252,25 +289,13 @@ func preferredEntityType(existing, incoming string) string {
 	return incoming
 }
 
-func clonePayloadMap(src map[string]any) map[string]any {
-	dst := make(map[string]any, len(src))
-	for k, v := range src {
-		dst[k] = v
+func mergeEntitiesByName(existing, incoming common.Product) map[string]any {
+	merged := parsePayload(existing.Content)
+	if merged == nil {
+		merged = map[string]any{}
 	}
-	return dst
-}
-
-func descriptionContainsLine(existing, line string) bool {
-	for _, part := range strings.Split(existing, "\n") {
-		if strings.EqualFold(strings.TrimSpace(part), line) {
-			return true
-		}
-	}
-	return false
-}
-
-func mergeEntityPayloadsByName(existingPayload, incomingPayload map[string]any) map[string]any {
-	merged := clonePayloadMap(existingPayload)
+	existingPayload := parsePayload(existing.Content)
+	incomingPayload := parsePayload(incoming.Content)
 	for key, value := range incomingPayload {
 		if _, exists := merged[key]; !exists || strings.TrimSpace(stringOf(merged[key])) == "" {
 			merged[key] = value
@@ -279,7 +304,7 @@ func mergeEntityPayloadsByName(existingPayload, incomingPayload map[string]any) 
 	merged["type"] = preferredEntityType(stringOf(existingPayload["type"]), stringOf(incomingPayload["type"]))
 	left := strings.TrimSpace(stringOf(existingPayload["description"]))
 	right := strings.TrimSpace(stringOf(incomingPayload["description"]))
-	if left != "" && right != "" && !descriptionContainsLine(left, right) {
+	if left != "" && right != "" && !strings.EqualFold(left, right) {
 		merged["description"] = left + "\n" + right
 	} else if left != "" {
 		merged["description"] = left
@@ -290,16 +315,42 @@ func mergeEntityPayloadsByName(existingPayload, incomingPayload map[string]any) 
 	return merged
 }
 
-func mergeEntitiesByName(existing, incoming common.Product) map[string]any {
-	return mergeEntityPayloadsByName(parsePayload(existing.Content), parsePayload(incoming.Content))
-}
-
 // buildReplacement folds an LLM-merged payload back into a replacement Product
 // for the existing row: aliases are recorded (entities), merge invariants are
 // applied (relations), provenance is unioned, and the payload is re-embedded.
 // Shared by Decide (single pair) and the batched judge so both paths produce
 // identical merged rows.
 func (d *LLMMergeDecider) BuildReplacement(ctx context.Context, existing, incoming common.Product, merged map[string]any) (common.Product, error) {
+	product, payload := d.assembleReplacement(existing, incoming, merged, nil)
+	texts := []string{payloadDescription(payload)}
+	vecs, err := d.Embed.Encode(ctx, texts)
+	if err != nil {
+		return common.Product{}, err
+	}
+	if len(vecs) == 0 {
+		return common.Product{}, fmt.Errorf("knowledge_compiler: re-embed of merged payload returned no vector")
+	}
+	product.Vector = vecs[0]
+	d.mu.Lock()
+	delete(d.pendingReembedIDs, existing.ID)
+	d.mu.Unlock()
+	return product, nil
+}
+
+func (d *LLMMergeDecider) buildDeferredReplacement(existing, incoming common.Product, merged map[string]any) common.Product {
+	product, _ := d.assembleReplacement(existing, incoming, merged, existing.Vector)
+	if existing.ID != "" {
+		d.mu.Lock()
+		if d.pendingReembedIDs == nil {
+			d.pendingReembedIDs = map[string]struct{}{}
+		}
+		d.pendingReembedIDs[existing.ID] = struct{}{}
+		d.mu.Unlock()
+	}
+	return product
+}
+
+func (d *LLMMergeDecider) assembleReplacement(existing, incoming common.Product, merged map[string]any, vec []float32) (common.Product, map[string]any) {
 	kind, _ := existing.Meta["kind"].(string)
 	if kind == "entity" {
 		oldName := entityNameValue(existing)
@@ -317,15 +368,6 @@ func (d *LLMMergeDecider) BuildReplacement(ctx context.Context, existing, incomi
 	merged = applyMergeInvariants(existing, merged, d.SourceMember, d.TargetMember)
 
 	chunkIDs := unionOrdered(common.MetaStringSlice(existing.Meta, "source_chunk_ids"), common.MetaStringSlice(incoming.Meta, "source_chunk_ids"))
-	texts := []string{payloadDescription(merged)}
-	vecs, err := d.Embed.Encode(ctx, texts)
-	if err != nil {
-		return common.Product{}, err
-	}
-	if len(vecs) == 0 {
-		return common.Product{}, fmt.Errorf("knowledge_compiler: re-embed of merged payload returned no vector")
-	}
-
 	meta := map[string]any{}
 	for k, v := range existing.Meta {
 		meta[k] = v
@@ -338,9 +380,9 @@ func (d *LLMMergeDecider) BuildReplacement(ctx context.Context, existing, incomi
 		TenantID: existing.TenantID,
 		Variant:  existing.Variant,
 		Content:  payloadJSON(merged),
-		Vector:   vecs[0],
+		Vector:   vec,
 		Meta:     meta,
-	}, nil
+	}, merged
 }
 
 // MergePairInput is one (existing, incoming) pair fed to the batched judge.
@@ -974,6 +1016,57 @@ func (g *GroupedDeduper) Rows() []common.Product {
 		out = append(out, g.stores[key].Snapshot()...)
 	}
 	return out
+}
+
+// FlushPendingReembeds batch-embeds every surviving row marked for deferred
+// re-embedding during exact-name entity merges and updates their vectors in
+// place. This replaces O(N) serial batch=1 embedding calls with one batched
+// Encode call while keeping merge order and relation semantics unchanged.
+func (g *GroupedDeduper) FlushPendingReembeds(ctx context.Context, embed common.Embedder) error {
+	dec, ok := g.decider.(*LLMMergeDecider)
+	if !ok || dec == nil || embed == nil {
+		return nil
+	}
+	pending := dec.TakePendingReembedIDs()
+	if len(pending) == 0 {
+		return nil
+	}
+
+	type target struct {
+		store *common.MemStore
+		row   common.Product
+	}
+	g.mu.Lock()
+	var targets []target
+	for _, key := range g.order {
+		store := g.stores[key]
+		for _, row := range store.Snapshot() {
+			if _, dirty := pending[row.ID]; dirty {
+				targets = append(targets, target{store: store, row: row})
+			}
+		}
+	}
+	g.mu.Unlock()
+
+	if len(targets) == 0 {
+		return nil
+	}
+	texts := make([]string, len(targets))
+	for i, t := range targets {
+		texts[i] = payloadDescription(parsePayload(t.row.Content))
+	}
+	vecs, err := embed.Encode(ctx, texts)
+	if err != nil {
+		return err
+	}
+	if len(vecs) != len(targets) {
+		return fmt.Errorf("knowledge_compiler: deferred batch re-embed returned %d vectors for %d rows", len(vecs), len(targets))
+	}
+	for i, t := range targets {
+		t.row.Vector = vecs[i]
+		t.store.Upsert(t.row)
+	}
+	return nil
 }
 
 // RewriteRelations mirrors the alias-rewrite tail of _struct_local_dedup:

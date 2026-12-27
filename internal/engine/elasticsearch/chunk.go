@@ -167,6 +167,30 @@ func (e *Engine) InsertChunksNoRefresh(ctx context.Context, chunks []map[string]
 	return e.insertChunks(ctx, chunks, baseName, datasetID, language, "")
 }
 
+// RefreshIndex explicitly refreshes all shards of baseName so any preceding
+// InsertChunksNoRefresh writes become immediately visible to subsequent search
+// and delete_by_query operations across every shard.
+func (e *Engine) RefreshIndex(ctx context.Context, baseName string, _ string) error {
+	if strings.TrimSpace(baseName) == "" {
+		return fmt.Errorf("index name cannot be empty")
+	}
+	res, err := e.client.Indices.Refresh(
+		e.client.Indices.Refresh.WithContext(ctx),
+		e.client.Indices.Refresh.WithIndex(baseName),
+	)
+	if err != nil {
+		return fmt.Errorf("elasticsearch refresh index %s: %w", baseName, err)
+	}
+	defer res.Body.Close()
+	if res.IsError() {
+		if res.StatusCode == http.StatusNotFound {
+			return nil
+		}
+		return fmt.Errorf("elasticsearch refresh index %s: status %s", baseName, res.Status())
+	}
+	return nil
+}
+
 // insertChunks is the shared bulk-insert body. An empty refresh omits the
 // parameter, which leaves the decision to the index (no forced refresh).
 // language is the dataset language, which only engines whose fulltext analyzer

@@ -259,6 +259,7 @@ func TestCropImageChunks_DocTypeFallbackCropsImageTableText(t *testing.T) {
 }
 
 func TestRestorePDFTextPreview(t *testing.T) {
+	t.Setenv("RAGFLOW_PDF_CROP_TEXT_CHUNKS", "true")
 	ctx := context.Background()
 	pos := jsonPositions(t, []float64{1, 10, 100, 10, 100})
 
@@ -352,6 +353,7 @@ func withIngestionGlobals(t *testing.T, kbID, docID string) context.Context {
 // during the chunker stage of a large PDF collapses from "whole document" to
 // "one chunk".
 func TestCropImageChunks_StreamingUpload(t *testing.T) {
+	t.Setenv("RAGFLOW_PDF_CROP_TEXT_CHUNKS", "true")
 	ctx := withIngestionGlobals(t, "kb1", "doc1")
 
 	rec := &recordingUploader{}
@@ -756,6 +758,7 @@ func TestLimitCropPositions(t *testing.T) {
 }
 
 func TestCropImageChunks_CapsPreviewPagesAndMergesTextPositions(t *testing.T) {
+	t.Setenv("RAGFLOW_PDF_CROP_TEXT_CHUNKS", "true")
 	ctx := withIngestionGlobals(t, "kb1", "doc1")
 
 	rec := &recordingUploader{}
@@ -798,5 +801,32 @@ func TestCropImageChunks_CapsPreviewPagesAndMergesTextPositions(t *testing.T) {
 	}
 	if string(out[0].PDFPositions) != string(in.PDFPositions) || string(out[0].Positions) != string(in.Positions) {
 		t.Fatalf("expected chunk metadata positions to remain unmodified")
+	}
+}
+
+func TestCropImageChunks_DefaultSkipsTextAndKeepsMedia(t *testing.T) {
+	t.Setenv("RAGFLOW_PDF_CROP_TEXT_CHUNKS", "")
+	ctx := context.Background()
+	pos := jsonPositions(t, []float64{1, 10, 100, 10, 100})
+	chunks := []schema.ChunkDoc{
+		{DocType: "text", Text: "plain text", PDFPositions: pos, Positions: pos},
+		{DocType: "image", Text: "figure", PDFPositions: pos},
+		{DocType: "table", Text: "table", PDFPositions: pos},
+	}
+	out := cropImageChunks(ctx, mockCropEngine{}, chunks)
+	if len(out) != 3 {
+		t.Fatalf("len(out) = %d, want 3", len(out))
+	}
+	if out[0].Image != "" || out[0].ImgID != "" {
+		t.Fatalf("text chunk must not be cropped by default, got image=%q img_id=%q", out[0].Image, out[0].ImgID)
+	}
+	if string(out[0].PDFPositions) != string(pos) || string(out[0].Positions) != string(pos) {
+		t.Fatal("text chunk coordinates must remain intact when skipped")
+	}
+	if !strings.HasPrefix(out[1].Image, "data:image/png;base64,") {
+		t.Fatalf("image chunk was not cropped: %q", out[1].Image)
+	}
+	if !strings.HasPrefix(out[2].Image, "data:image/png;base64,") {
+		t.Fatalf("table chunk was not cropped: %q", out[2].Image)
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/cespare/xxhash/v2"
@@ -644,15 +645,64 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 	if len(dataRows) == 0 && len(metaRows) == 0 {
 		return nil
 	}
-	// Two-phase ordered write:
-	//  1. Write all entity/relation batches concurrently with InsertChunksNoRefresh
-	//     (falling back to InsertChunks on engines without the no-refresh method).
-	//  2. Only after every data batch succeeds, write the trailing kg_build_meta
-	//     batch with InsertChunks (refresh="wait_for"), making all entity/relation
-	//     rows and the build marker visible atomically with a single refresh.
-	if err := writeStructureBatchesTwoPhase(ctx, eng, baseName, kb, dataRows, metaRows); err != nil {
-		return err
+	// Four-step ordered write with explicit full-index refresh barrier:
+	//  1. Write all entity/relation batches concurrently via InsertChunksNoRefresh
+	//     (only when the engine also supports explicit index-level RefreshIndex;
+	//     otherwise fall back to InsertChunks).
+	//  2. Delete any superseded stale dataset rows so they cannot coexist with
+	//     the refreshed new rows.
+	//  3. Run an explicit index-level RefreshIndex covering EVERY shard of
+	//     baseName (bulk?refresh=wait_for only refreshes shards touched by that
+	//     single bulk request, which is insufficient on multi-shard indices).
+	//  4. Write the trailing kg_build_meta batch with InsertChunks (wait_for)
+	//     only after all shards have refreshed and stale rows are deleted.
+	//
+	// Failure/cancel cleanup invariant: if ANY InsertChunksNoRefresh batch was
+	// dispatched and an error or cancellation aborts before Step 3 completes,
+	// defer runs an explicit full-index RefreshIndex under a bounded background
+	// context so consumer.go's subsequent delete_by_query purge (on dataset
+	// deletion) sees 100% of partially written NoRefresh docs with zero ghosts.
+	useNoRefresh := supportsNoRefreshWithBarrier(eng)
+	var wroteNoRefresh atomic.Bool
+	cleanupRefreshNeeded := false
+	defer func() {
+		if !cleanupRefreshNeeded || !wroteNoRefresh.Load() {
+			return
+		}
+		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), writeCleanupRefreshTimeout)
+		defer cancel()
+		if rerr := refreshIndex(refreshCtx, eng, baseName, kb); rerr != nil {
+			common.Warn("knowledge_compile: cleanup index refresh failed after WriteMergedStructure error",
+				zap.String("index", baseName), zap.String("kb_id", kb), zap.Error(rerr))
+		}
+	}()
+
+	if len(dataRows) > 0 {
+		if useNoRefresh {
+			cleanupRefreshNeeded = true
+		}
+		jobs := make([]CompilerJob, 0, (len(dataRows)+writeMergedBatchSize-1)/writeMergedBatchSize)
+		for start := 0; start < len(dataRows); start += writeMergedBatchSize {
+			end := start + writeMergedBatchSize
+			if end > len(dataRows) {
+				end = len(dataRows)
+			}
+			batch := dataRows[start:end]
+			jobs = append(jobs, func() error {
+				if useNoRefresh {
+					wroteNoRefresh.Store(true)
+					_, err := insertChunksNoRefresh(ctx, eng, batch, baseName, kb, "")
+					return err
+				}
+				_, err := eng.InsertChunks(ctx, batch, baseName, kb, "")
+				return err
+			})
+		}
+		if err := runCompilerWriteJobs(ctx, jobs); err != nil {
+			return err
+		}
 	}
+
 	if len(staleIDs) > 0 {
 		if _, err := eng.DeleteChunks(ctx, map[string]interface{}{"id": staleIDs, "kb_id": kb}, baseName, kb); err != nil {
 			return fmt.Errorf("structure merge remove superseded rows: %w", err)
@@ -662,6 +712,28 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 		// one.
 		w.recordArtifactRemovals(ctx, kb, staleIDs)
 	}
+
+	if wroteNoRefresh.Load() {
+		if err := refreshIndex(ctx, eng, baseName, kb); err != nil {
+			return fmt.Errorf("structure merge refresh index %s: %w", baseName, err)
+		}
+		cleanupRefreshNeeded = false
+	}
+
+	// Step 4: all data batches are visible across every shard and stale rows
+	// are removed. Write the kg_build_meta build-marker batch(es) last with
+	// refresh="wait_for".
+	for start := 0; start < len(metaRows); start += writeMergedBatchSize {
+		end := start + writeMergedBatchSize
+		if end > len(metaRows) {
+			end = len(metaRows)
+		}
+		batch := metaRows[start:end]
+		if _, err := eng.InsertChunks(ctx, batch, baseName, kb, ""); err != nil {
+			return err
+		}
+	}
+
 	allRows := make([]map[string]interface{}, 0, len(dataRows)+len(metaRows))
 	allRows = append(allRows, dataRows...)
 	allRows = append(allRows, metaRows...)
@@ -673,6 +745,22 @@ type noRefreshChunkInserter interface {
 	InsertChunksNoRefresh(ctx context.Context, chunks []map[string]interface{}, baseName string, datasetID string, language string) ([]string, error)
 }
 
+type indexRefresher interface {
+	RefreshIndex(ctx context.Context, baseName string, datasetID string) error
+}
+
+const writeCleanupRefreshTimeout = 10 * time.Second
+
+// supportsNoRefreshWithBarrier reports whether eng supports BOTH NoRefresh bulk
+// inserts AND an explicit index-level RefreshIndex barrier across all shards.
+func supportsNoRefreshWithBarrier(eng engine.DocEngine) bool {
+	if _, ok := eng.(noRefreshChunkInserter); !ok {
+		return false
+	}
+	_, ok := eng.(indexRefresher)
+	return ok
+}
+
 func insertChunksNoRefresh(ctx context.Context, eng engine.DocEngine, chunks []map[string]interface{}, baseName, datasetID, language string) ([]string, error) {
 	if bulk, ok := eng.(noRefreshChunkInserter); ok {
 		return bulk.InsertChunksNoRefresh(ctx, chunks, baseName, datasetID, language)
@@ -680,67 +768,9 @@ func insertChunksNoRefresh(ctx context.Context, eng engine.DocEngine, chunks []m
 	return eng.InsertChunks(ctx, chunks, baseName, datasetID, language)
 }
 
-func writeStructureBatchesTwoPhase(ctx context.Context, eng engine.DocEngine, baseName, kb string, dataRows, metaRows []map[string]interface{}) error {
-	if len(metaRows) == 0 {
-		if len(dataRows) == 0 {
-			return nil
-		}
-		// Defensive fallback: if no meta rows exist, run all non-final data
-		// batches with NoRefresh and flush visibility on the final data batch.
-		split := ((len(dataRows) - 1) / writeMergedBatchSize) * writeMergedBatchSize
-		if split > 0 {
-			jobs := make([]CompilerJob, 0, split/writeMergedBatchSize)
-			for start := 0; start < split; start += writeMergedBatchSize {
-				batch := dataRows[start : start+writeMergedBatchSize]
-				jobs = append(jobs, func() error {
-					_, err := insertChunksNoRefresh(ctx, eng, batch, baseName, kb, "")
-					return err
-				})
-			}
-			if err := runCompilerWriteJobs(ctx, jobs); err != nil {
-				return err
-			}
-		}
-		_, err := eng.InsertChunks(ctx, dataRows[split:], baseName, kb, "")
-		return err
-	}
-
-	if len(dataRows) > 0 {
-		jobs := make([]CompilerJob, 0, (len(dataRows)+writeMergedBatchSize-1)/writeMergedBatchSize)
-		for start := 0; start < len(dataRows); start += writeMergedBatchSize {
-			end := start + writeMergedBatchSize
-			if end > len(dataRows) {
-				end = len(dataRows)
-			}
-			batch := dataRows[start:end]
-			jobs = append(jobs, func() error {
-				_, err := insertChunksNoRefresh(ctx, eng, batch, baseName, kb, "")
-				return err
-			})
-		}
-		if err := runCompilerWriteJobs(ctx, jobs); err != nil {
-			return err
-		}
-	}
-
-	// Phase 2: all preceding entity/relation batches succeeded. Write the
-	// kg_build_meta marker batch(es) last, with refresh="wait_for" on the final
-	// batch so every preceding row becomes searchable atomically.
-	for start := 0; start < len(metaRows); start += writeMergedBatchSize {
-		end := start + writeMergedBatchSize
-		if end > len(metaRows) {
-			end = len(metaRows)
-		}
-		batch := metaRows[start:end]
-		if end < len(metaRows) {
-			if _, err := insertChunksNoRefresh(ctx, eng, batch, baseName, kb, ""); err != nil {
-				return err
-			}
-			continue
-		}
-		if _, err := eng.InsertChunks(ctx, batch, baseName, kb, ""); err != nil {
-			return err
-		}
+func refreshIndex(ctx context.Context, eng engine.DocEngine, baseName, datasetID string) error {
+	if refresher, ok := eng.(indexRefresher); ok {
+		return refresher.RefreshIndex(ctx, baseName, datasetID)
 	}
 	return nil
 }

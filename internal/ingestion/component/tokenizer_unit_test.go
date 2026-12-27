@@ -27,6 +27,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -40,6 +41,7 @@ import (
 // stubEmbedder records every call and returns canned vectors.
 // Matches the Embedder contract: len(results) == len(texts).
 type stubEmbedder struct {
+	mu            sync.Mutex
 	calls         atomic.Int32
 	dim           int
 	maxTokens     int
@@ -69,19 +71,28 @@ func (s *stubEmbedder) BatchSize() int {
 }
 
 func (s *stubEmbedder) Encode(ctx context.Context, texts []string) ([]EmbeddingResult, error) {
-	s.calls.Add(1)
+	callIdx := int(s.calls.Add(1)) - 1
 	copied := append([]string(nil), texts...)
+	s.mu.Lock()
 	s.callInputs = append(s.callInputs, copied)
-	if s.delay > 0 {
-		time.Sleep(s.delay)
-	}
-	if s.err != nil {
-		return nil, s.err
-	}
-	callIdx := int(s.calls.Load()) - 1
+	delay := s.delay
+	retErr := s.err
 	var cfg embeddingCallResult
 	if callIdx < len(s.resultsByCall) {
 		cfg = s.resultsByCall[callIdx]
+	}
+	var customTok int
+	hasCustomTok := callIdx < len(s.callTokens)
+	if hasCustomTok {
+		customTok = s.callTokens[callIdx]
+	}
+	dim := s.dim
+	s.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	if retErr != nil {
+		return nil, retErr
 	}
 	out := make([]EmbeddingResult, len(texts))
 	for i := range texts {
@@ -89,12 +100,12 @@ func (s *stubEmbedder) Encode(ctx context.Context, texts []string) ([]EmbeddingR
 		if i < len(cfg.vectors) {
 			v = append([]float64(nil), cfg.vectors[i]...)
 		} else {
-			v = make([]float64, s.dim)
+			v = make([]float64, dim)
 			v[0] = float64(i + 1)
 		}
 		tokenCount := len(texts[i])
-		if callIdx < len(s.callTokens) {
-			tokenCount = s.callTokens[callIdx]
+		if hasCustomTok {
+			tokenCount = customTok
 		} else if cfg.tokenCount > 0 {
 			tokenCount = cfg.tokenCount
 		}

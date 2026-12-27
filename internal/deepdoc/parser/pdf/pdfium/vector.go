@@ -29,8 +29,9 @@ typedef struct FS_RECTF_ {
 } FS_RECTF;
 
 enum {
-    VECTOR_PAGEOBJ_PATH = 2,
-    VECTOR_PAGEOBJ_FORM = 5,
+    VECTOR_PAGEOBJ_PATH  = 2,
+    VECTOR_PAGEOBJ_IMAGE = 3,
+    VECTOR_PAGEOBJ_FORM  = 5,
 
     VECTOR_SEGMENT_LINETO   = 0,
     VECTOR_SEGMENT_BEZIERTO = 1,
@@ -599,4 +600,128 @@ func extractPathObject(obj C.FPDF_PAGEOBJECT, parent pdfAffine, xf displayTransf
 		StrokeWidth:    strokeWidth,
 		Segments:       segments,
 	}, true
+}
+
+// PageImageCoverage reports the raster-image area coverage of a 0-based page
+// using the already-open PDFium document: maxObjRatio is the largest single
+// image object's fraction of page area, and totalRatio is the summed fraction
+// across all image objects (including those nested inside Form XObjects).
+func (d *Document) PageImageCoverage(pageNum int) (maxObjRatio, totalRatio float64, err error) {
+	if d == nil {
+		return 1, 1, errors.New("pdfium: nil document")
+	}
+	if pageNum < 0 {
+		return 1, 1, fmt.Errorf("pdfium: invalid page index %d", pageNum)
+	}
+	pdfsync.With(func() {
+		if d.handle == nil {
+			maxObjRatio, totalRatio, err = 1, 1, errors.New("pdfium: document is closed")
+			return
+		}
+		page := C.FPDF_LoadPage(d.handle, C.int(pageNum))
+		if page == nil {
+			maxObjRatio, totalRatio, err = 1, 1, fmt.Errorf("pdfium: FPDF_LoadPage(%d) returned nil", pageNum)
+			return
+		}
+		defer C.FPDF_ClosePage(page)
+		maxObjRatio, totalRatio = pageImageCoverageLocked(page)
+	})
+	return maxObjRatio, totalRatio, err
+}
+
+// PageImageCoverage inspects raster-image coverage of a 0-based page from raw
+// PDF bytes. Prefer (*Document).PageImageCoverage when a Document is already open.
+func PageImageCoverage(pdfData []byte, pageNum int) (float64, float64, error) {
+	doc, err := OpenDocument(pdfData)
+	if err != nil {
+		return 1, 1, err
+	}
+	defer doc.Close()
+	return doc.PageImageCoverage(pageNum)
+}
+
+func pageImageCoverageLocked(page C.FPDF_PAGE) (maxObjRatio, totalRatio float64) {
+	pageW := float64(C.FPDF_GetPageWidth(page))
+	pageH := float64(C.FPDF_GetPageHeight(page))
+	pageArea := pageW * pageH
+	if pageArea <= 0 || math.IsNaN(pageArea) || math.IsInf(pageArea, 0) {
+		return 1, 1
+	}
+	count := int(C.FPDFPage_CountObjects(page))
+	if count <= 0 {
+		return 0, 0
+	}
+	root := identityPDFAffine()
+	var unknownBounds bool
+	for i := 0; i < count; i++ {
+		obj := C.FPDFPage_GetObject(page, C.int(i))
+		if obj == nil {
+			continue
+		}
+		collectPageObjectImageCoverage(obj, root, pageArea, 0, &maxObjRatio, &totalRatio, &unknownBounds)
+		if unknownBounds {
+			return 1, 1
+		}
+	}
+	return maxObjRatio, totalRatio
+}
+
+func collectPageObjectImageCoverage(
+	obj C.FPDF_PAGEOBJECT,
+	parent pdfAffine,
+	pageArea float64,
+	depth int,
+	maxObjRatio *float64,
+	totalRatio *float64,
+	unknownBounds *bool,
+) {
+	if obj == nil || depth > 16 || *unknownBounds {
+		return
+	}
+	switch int(C.FPDFPageObj_GetType(obj)) {
+	case C.VECTOR_PAGEOBJ_FORM:
+		formMatrix := parent.compose(readObjectMatrix(obj))
+		n := int(C.FPDFFormObj_CountObjects(obj))
+		for i := 0; i < n; i++ {
+			child := C.FPDFFormObj_GetObject(obj, C.ulong(i))
+			collectPageObjectImageCoverage(child, formMatrix, pageArea, depth+1, maxObjRatio, totalRatio, unknownBounds)
+			if *unknownBounds {
+				return
+			}
+		}
+	case C.VECTOR_PAGEOBJ_IMAGE:
+		var left, bottom, right, top C.float
+		if C.FPDFPageObj_GetBounds(obj, &left, &bottom, &right, &top) == 0 {
+			*unknownBounds = true
+			return
+		}
+		corners := [4][2]float64{
+			{float64(left), float64(bottom)},
+			{float64(right), float64(bottom)},
+			{float64(right), float64(top)},
+			{float64(left), float64(top)},
+		}
+		minX, minY := math.Inf(1), math.Inf(1)
+		maxX, maxY := math.Inf(-1), math.Inf(-1)
+		for _, pt := range corners {
+			tx, ty := parent.apply(pt[0], pt[1])
+			minX = math.Min(minX, tx)
+			maxX = math.Max(maxX, tx)
+			minY = math.Min(minY, ty)
+			maxY = math.Max(maxY, ty)
+		}
+		w := maxX - minX
+		h := maxY - minY
+		if w <= 0 || h <= 0 || math.IsNaN(w) || math.IsNaN(h) {
+			return
+		}
+		ratio := (w * h) / pageArea
+		if ratio > 1 {
+			ratio = 1
+		}
+		if ratio > *maxObjRatio {
+			*maxObjRatio = ratio
+		}
+		*totalRatio += ratio
+	}
 }

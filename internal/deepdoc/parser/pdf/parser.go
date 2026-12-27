@@ -227,9 +227,11 @@ func (p *Parser) processPageWithRenderer(ctx context.Context, engine pdf.PDFEngi
 	var pageTables []pdf.TableItem
 	var dlaRegions []pdf.DLAPageRegions
 
+	allowSkipOCR := skipElectronicOCRDetect() && pageSafeToSkipElectronicOCR(engine, renderer, pg, chars)
+
 	if pageImg != nil && renderErr == nil {
 		common.Info("deepdoc pdf parse: stage", zap.Int("page", pg), zap.String("stage", "ocr start"))
-		ocrBoxes, updatedChars, ocrUsed = p.processPageBoxes(ctx, pageImg, chars, pg, renderErr, isScanNoise, docAnalyzer, pageZoom)
+		ocrBoxes, updatedChars, ocrUsed = p.processPageBoxes(ctx, pageImg, chars, pg, renderErr, isScanNoise, allowSkipOCR, docAnalyzer, pageZoom)
 		common.Info("deepdoc pdf parse: stage", zap.Int("page", pg), zap.String("stage", "ocr done"))
 		annotated, pageTables, dlaRegions = p.enrichOnePageWithDeepDoc(
 			ctx, pageImg, ocrBoxes, pg, renderErr, docAnalyzer, tb, pageZoom)
@@ -260,7 +262,7 @@ func (p *Parser) processPageWithRenderer(ctx context.Context, engine pdf.PDFEngi
 			retryImg, retryRenderErr = p.renderAtDPI(ctx, engine, pg, retryZoom*72)
 		}
 		if retryRenderErr == nil && retryImg != nil {
-			ocrBoxes, updatedChars, ocrUsed = p.processPageBoxes(ctx, retryImg, chars, pg, retryRenderErr, isScanNoise, docAnalyzer, retryZoom)
+			ocrBoxes, updatedChars, ocrUsed = p.processPageBoxes(ctx, retryImg, chars, pg, retryRenderErr, isScanNoise, allowSkipOCR, docAnalyzer, retryZoom)
 			annotated, pageTables, dlaRegions = p.enrichOnePageWithDeepDoc(
 				ctx, retryImg, ocrBoxes, pg, retryRenderErr, docAnalyzer, tb, retryZoom)
 			pageImg = retryImg
@@ -296,19 +298,27 @@ func (p *Parser) processPageWithRenderer(ctx context.Context, engine pdf.PDFEngi
 	}
 }
 
-// minElectronicOCRSkipChars is the minimum number of usable non-whitespace
-// embedded runes required before a page can safely bypass full-page OCRDetect.
-// Scanned pages frequently carry a tiny embedded header, footer, or page number
-// (e.g. "Page 1", "第 3 页"); keeping OCRDetect active below this threshold
-// ensures scanned body content is never dropped.
-const minElectronicOCRSkipChars = 16
+const (
+	// minElectronicOCRSkipChars is the minimum number of usable non-whitespace
+	// embedded runes required before a page can safely bypass full-page
+	// OCRDetect. Keeps OCRDetect active on scanned pages carrying short
+	// electronic headers, footers, or watermarks.
+	minElectronicOCRSkipChars = 64
 
-// skipElectronicOCRDetect reports whether electronic text pages with clean
-// embedded characters should bypass full-page OCRDetect and construct text
-// boxes directly via layout.CharsToBoxes. Defaults to true; disabled when
-// RAGFLOW_DEEPDOC_SKIP_ELECTRONIC_OCR_DETECT is "0", "false", or "no"
-// (case-insensitive). DLA, TSR, figure/equation VLM, and OCR for scanned,
-// sparse-header, or garbled pages remain active.
+	// maxElectronicOCRSkipImageObjRatio / SumRatio cap the raster-image area
+	// allowed on a page that skips OCRDetect (only tiny header logos / icons
+	// < 1.5% of page area). Any page with a scan background, screenshot, or
+	// embedded figure >= 1.5% runs full OCRDetect so embedded text is never lost.
+	maxElectronicOCRSkipImageObjRatio = 0.015
+	maxElectronicOCRSkipImageSumRatio = 0.015
+)
+
+// skipElectronicOCRDetect reports whether pure electronic text pages with clean
+// embedded characters and no body-level raster images should bypass full-page
+// OCRDetect and construct text boxes directly via layout.CharsToBoxes. Defaults
+// to true; disabled when RAGFLOW_DEEPDOC_SKIP_ELECTRONIC_OCR_DETECT is "0",
+// "false", or "no" (case-insensitive). DLA, TSR, figure/equation VLM, and OCR
+// for scanned, mixed-image, sparse-header, or locally garbled pages remain active.
 func skipElectronicOCRDetect() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("RAGFLOW_DEEPDOC_SKIP_ELECTRONIC_OCR_DETECT"))) {
 	case "0", "false", "no":
@@ -318,43 +328,57 @@ func skipElectronicOCRDetect() bool {
 	}
 }
 
-// canSkipElectronicOCRDetect verifies that chars form a genuine, non-garbled
-// electronic text layer dense enough to bypass full-page OCRDetect.
+// canSkipElectronicOCRDetect verifies that chars form a substantial, strictly
+// clean electronic text layer with zero local garbled/PUA/replacement glyphs.
 func canSkipElectronicOCRDetect(chars []pdf.TextChar) bool {
 	if len(chars) == 0 {
 		return false
 	}
 	var (
 		usableNonSpace int
-		totalNonSpace  int
 		textBuilder    strings.Builder
 	)
 	for _, c := range chars {
 		textBuilder.WriteString(c.Text)
 		nonSpaceInChar := 0
 		for _, r := range c.Text {
-			if !unicode.IsSpace(r) {
-				nonSpaceInChar++
+			if unicode.IsSpace(r) {
+				continue
 			}
+			if r == unicode.ReplacementChar || unicode.Is(unicode.Co, r) {
+				return false
+			}
+			nonSpaceInChar++
 		}
 		if nonSpaceInChar == 0 {
 			continue
 		}
-		totalNonSpace += nonSpaceInChar
-		if usableNativeChar(c) {
-			usableNonSpace += nonSpaceInChar
+		if !usableNativeChar(c) {
+			return false
 		}
+		usableNonSpace += nonSpaceInChar
 	}
 	if usableNonSpace < minElectronicOCRSkipChars {
 		return false
 	}
-	// Guard against garbled or unmapped-placeholder layers even below
-	// util.IsGarbledPage's 20-char floor.
 	fullText := textBuilder.String()
-	if util.IsGarbledText(fullText, 0.3) || util.PdfOxideUnmappedGarbled(fullText) {
+	if util.PdfOxideUnmappedGarbled(fullText) {
 		return false
 	}
-	if totalNonSpace > 0 && float64(usableNonSpace)/float64(totalNonSpace) < 0.7 {
+	return true
+}
+
+// pageSafeToSkipElectronicOCR requires BOTH a strictly clean, dense embedded
+// text layer AND verified absence of body-level raster images (< 1.5% area).
+func pageSafeToSkipElectronicOCR(engine pdf.PDFEngine, renderer PageRenderer, pg int, chars []pdf.TextChar) bool {
+	if !canSkipElectronicOCRDetect(chars) {
+		return false
+	}
+	maxObjRatio, totalRatio, ok := inspectPageImageCoverage(engine, renderer, pg)
+	if !ok {
+		return false
+	}
+	if maxObjRatio >= maxElectronicOCRSkipImageObjRatio || totalRatio >= maxElectronicOCRSkipImageSumRatio {
 		return false
 	}
 	return true
@@ -397,7 +421,7 @@ func canSkipElectronicOCRDetect(chars []pdf.TextChar) bool {
 //     glyphs so downstream median-height/width stats stay meaningful.
 //   - bool: whether OCR was actually used to produce ocrBoxes.
 func (p *Parser) processPageBoxes(ctx context.Context, pageImg image.Image, chars []pdf.TextChar, pg int,
-	renderErr error, isScanNoise bool, docAnalyzer pdf.DocAnalyzer, zoom float64,
+	renderErr error, isScanNoise bool, allowSkipOCR bool, docAnalyzer pdf.DocAnalyzer, zoom float64,
 ) ([]pdf.TextBox, []pdf.TextChar, bool) {
 	var ocrBoxes []pdf.TextBox
 	ocrUsed := false
@@ -405,7 +429,7 @@ func (p *Parser) processPageBoxes(ctx context.Context, pageImg image.Image, char
 	if renderErr == nil && pageImg != nil {
 		hasCleanChars := len(chars) > 0 && !isScanNoise && !util.IsGarbledPage(chars)
 		if hasCleanChars {
-			if skipElectronicOCRDetect() && canSkipElectronicOCRDetect(chars) {
+			if allowSkipOCR {
 				ocrBoxes = lyt.CharsToBoxes(chars, pg, p.Config.SortByTop)
 				if len(ocrBoxes) == 0 {
 					ocrBoxes = p.ocrMergeChars(ctx, pageImg, chars, docAnalyzer, pg, zoom)

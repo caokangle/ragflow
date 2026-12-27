@@ -156,7 +156,6 @@ func (c *KnowledgeCompilerComponent) Invoke(ctx context.Context, db *gorm.DB, in
 	if err != nil {
 		return nil, err
 	}
-	upstreamTokens, hasUpstreamTokens := readEmbeddingTokenConsumption(inputs)
 	if skip, fileName, fileType, minChunks := shouldSkipKnowledgeCompile(ctx, inputs, len(in.Chunks)); skip {
 		clog.Info("knowledge_compiler: skipped by KC_SKIP_FILE_TYPES",
 			zap.String("doc_id", in.DocID),
@@ -166,9 +165,6 @@ func (c *KnowledgeCompilerComponent) Invoke(ctx context.Context, db *gorm.DB, in
 			zap.Int("min_chunks", minChunks),
 		)
 		result := mergeChunks(inputs, nil)
-		if hasUpstreamTokens {
-			result["embedding_token_consumption"] = upstreamTokens
-		}
 		(progress.Window{Span: 1}).Report(ctx, 1)
 		return result, nil
 	}
@@ -179,10 +175,7 @@ func (c *KnowledgeCompilerComponent) Invoke(ctx context.Context, db *gorm.DB, in
 	// Each spec compiles independently; products are stamped with the producing
 	// template's id and kind. All products are buffered (no streaming sink), so
 	// the post-run loop below covers every row (M1).
-	var (
-		out                     common.Outputs
-		compilerEmbeddingTokens int64
-	)
+	var out common.Outputs
 	for specIndex, spec := range specs {
 		variant, err := common.KindToVariant(spec.Kind)
 		if err != nil {
@@ -234,7 +227,6 @@ func (c *KnowledgeCompilerComponent) Invoke(ctx context.Context, db *gorm.DB, in
 			specIn.VariantSpecific["parser_config"] = spec.Config
 		}
 
-		tokensBefore := embedTokensUsed(deps.Embed)
 		var o common.Outputs
 		switch variant {
 		case common.VariantStructure:
@@ -250,9 +242,6 @@ func (c *KnowledgeCompilerComponent) Invoke(ctx context.Context, db *gorm.DB, in
 		}
 		if err != nil {
 			return nil, err
-		}
-		if delta := embedTokensUsed(deps.Embed) - tokensBefore; delta > 0 {
-			compilerEmbeddingTokens += delta
 		}
 
 		if err := ctx.Err(); err != nil {
@@ -326,50 +315,11 @@ func (c *KnowledgeCompilerComponent) Invoke(ctx context.Context, db *gorm.DB, in
 	if len(out.WikiActiveStates) > 0 {
 		result["wiki_active_map_states"] = wikiActiveStateValues(out.WikiActiveStates)
 	}
-	if totalTokens := upstreamTokens + int(compilerEmbeddingTokens); totalTokens > 0 || hasUpstreamTokens {
-		result["embedding_token_consumption"] = totalTokens
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	(progress.Window{Span: 1}).Report(ctx, 1)
 	return result, nil
-}
-
-func embedTokensUsed(emb common.Embedder) int64 {
-	if reporter, ok := emb.(common.TokenUsageReporter); ok && reporter != nil {
-		return reporter.TokensUsed()
-	}
-	return 0
-}
-
-func readEmbeddingTokenConsumption(m map[string]any) (int, bool) {
-	if m == nil {
-		return 0, false
-	}
-	raw, exists := m["embedding_token_consumption"]
-	if !exists || raw == nil {
-		return 0, false
-	}
-	switch v := raw.(type) {
-	case int:
-		if v < 0 {
-			return 0, true
-		}
-		return v, true
-	case int64:
-		if v < 0 {
-			return 0, true
-		}
-		return int(v), true
-	case float64:
-		if v < 0 {
-			return 0, true
-		}
-		return int(v), true
-	default:
-		return 0, false
-	}
 }
 
 func normalizeSkipFileType(raw string) string {

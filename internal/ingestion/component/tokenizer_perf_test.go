@@ -30,13 +30,14 @@ import (
 )
 
 type concurrentRecordingEmbedder struct {
-	batchSize   int
-	delay       time.Duration
-	failOnText  string
-	mu          sync.Mutex
-	calls       [][]string
-	inFlight    atomic.Int32
-	maxInFlight atomic.Int32
+	batchSize     int
+	delay         time.Duration
+	failOnText    string
+	cancelOnFirst context.CancelFunc
+	mu            sync.Mutex
+	calls         [][]string
+	inFlight      atomic.Int32
+	maxInFlight   atomic.Int32
 }
 
 func (e *concurrentRecordingEmbedder) MaxTokens() int { return 8192 }
@@ -57,6 +58,10 @@ func (e *concurrentRecordingEmbedder) Encode(ctx context.Context, texts []string
 	}
 	defer e.inFlight.Add(-1)
 
+	if e.cancelOnFirst != nil {
+		e.cancelOnFirst()
+	}
+
 	if e.delay > 0 {
 		select {
 		case <-ctx.Done():
@@ -74,7 +79,6 @@ func (e *concurrentRecordingEmbedder) Encode(ctx context.Context, texts []string
 		if e.failOnText != "" && text == e.failOnText {
 			return nil, errors.New("boom on " + text)
 		}
-		// Deterministic text-specific vector so ordering verification is exact.
 		sum := 0.0
 		for _, r := range text {
 			sum += float64(r)
@@ -87,7 +91,7 @@ func (e *concurrentRecordingEmbedder) Encode(ctx context.Context, texts []string
 	return out, nil
 }
 
-func TestTokenizer_SkipsPreEmbeddedCompileRowsAndMergesTitleAndUpstreamTokens(t *testing.T) {
+func TestTokenizer_EncodesAllRowsIncludingCompileKwdWithTitleBlendingAndSingleBatch(t *testing.T) {
 	t.Setenv("TOKENIZER_EMBEDDING_CONCURRENCY", "2")
 	emb := &concurrentRecordingEmbedder{batchSize: 64}
 	c, err := NewTokenizerComponentWithResolver(map[string]any{
@@ -100,27 +104,26 @@ func TestTokenizer_SkipsPreEmbeddedCompileRowsAndMergesTitleAndUpstreamTokens(t 
 		t.Fatalf("NewTokenizerComponentWithResolver: %v", err)
 	}
 
-	preVec := []float64{42.5, -7.25}
+	compilerVec := []float64{42.5, -7.25}
+	graphText := `{"name":"Alice","description":"Engineer"}`
 	out, err := c.Invoke(context.Background(), nil, map[string]any{
-		"name":                        "report.pdf",
-		"kb_id":                       "kb-1",
-		"embedding_token_consumption": 1000, // upstream Compiler tokens
+		"name":  "report.pdf",
+		"kb_id": "kb-1",
 		"chunks": []map[string]any{
 			{"id": "c1", "text": "source one"},
-			{"id": "g1", "text": `{"name":"Alice","description":"Engineer"}`, "compile_kwd": "graph", "q_2_vec": preVec},
+			{"id": "g1", "text": graphText, "compile_kwd": "graph", "q_2_vec": compilerVec},
 			{"id": "c2", "text": "source two"},
-			{"id": "g2", "text": `{"from":"Alice","to":"Bob"}`, "compile_kwd": "graph"}, // no vector yet -> must embed
 		},
 	})
 	if err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
 
-	// Title + c1 + c2 + g2 fit into a single batch of 4; g1 (pre-embedded compile_kwd) is skipped.
+	// Title + all 3 chunks (including compile_kwd row) fit in 1 merged batch.
 	if len(emb.calls) != 1 {
-		t.Fatalf("Encode calls = %d, want 1 (title merged with non-preembedded chunks): %#v", len(emb.calls), emb.calls)
+		t.Fatalf("Encode calls = %d, want 1: %#v", len(emb.calls), emb.calls)
 	}
-	wantInputs := []string{"report.pdf", "source one", "source two", `{"from":"Alice","to":"Bob"}`}
+	wantInputs := []string{"report.pdf", "source one", graphText, "source two"}
 	if len(emb.calls[0]) != len(wantInputs) {
 		t.Fatalf("batch inputs = %#v, want %#v", emb.calls[0], wantInputs)
 	}
@@ -131,32 +134,25 @@ func TestTokenizer_SkipsPreEmbeddedCompileRowsAndMergesTitleAndUpstreamTokens(t 
 	}
 
 	chunks, ok := schema.ChunkCarrierToMaps(out["chunks"])
-	if !ok || len(chunks) != 4 {
-		t.Fatalf("chunks len = %d, want 4", len(chunks))
+	if !ok || len(chunks) != 3 {
+		t.Fatalf("chunks len = %d, want 3", len(chunks))
 	}
-	// Pre-embedded graph row keeps its exact Compiler vector untouched (not title-blended).
-	gotPreVec, _ := chunks[1]["q_2_vec"].([]float64)
-	if len(gotPreVec) != 2 || gotPreVec[0] != preVec[0] || gotPreVec[1] != preVec[1] {
-		t.Fatalf("pre-embedded graph vector = %v, want %v", gotPreVec, preVec)
-	}
-
-	// Source chunk vector equals 0.1*title + 0.9*content.
+	// Graph row MUST be re-embedded in dataset retrieval vector space with 0.1*title + 0.9*content.
 	titleSum := 0.0
 	for _, r := range "report.pdf" {
 		titleSum += float64(r)
 	}
-	c1Sum := 0.0
-	for _, r := range "source one" {
-		c1Sum += float64(r)
+	graphSum := 0.0
+	for _, r := range graphText {
+		graphSum += float64(r)
 	}
-	wantC1 := []float64{0.1*titleSum + 0.9*c1Sum, 0.1*float64(len("report.pdf")) + 0.9*float64(len("source one"))}
-	gotC1, _ := chunks[0]["q_2_vec"].([]float64)
-	if len(gotC1) != 2 || math.Abs(gotC1[0]-wantC1[0]) > 1e-9 || math.Abs(gotC1[1]-wantC1[1]) > 1e-9 {
-		t.Fatalf("c1 vector = %v, want %v", gotC1, wantC1)
+	wantG1 := []float64{0.1*titleSum + 0.9*graphSum, 0.1*float64(len("report.pdf")) + 0.9*float64(len(graphText))}
+	gotG1, _ := chunks[1]["q_2_vec"].([]float64)
+	if len(gotG1) != 2 || math.Abs(gotG1[0]-wantG1[0]) > 1e-9 || math.Abs(gotG1[1]-wantG1[1]) > 1e-9 {
+		t.Fatalf("graph row vector = %v, want title-blended %v", gotG1, wantG1)
 	}
 
-	// Token consumption equals upstream Compiler tokens (1000) + Tokenizer tokens.
-	wantTokens := 1000 + len("report.pdf") + len("source one") + len("source two") + len(`{"from":"Alice","to":"Bob"}`)
+	wantTokens := len("report.pdf") + len("source one") + len(graphText) + len("source two")
 	if got := out["embedding_token_consumption"]; got != wantTokens {
 		t.Fatalf("embedding_token_consumption = %v, want %d", got, wantTokens)
 	}
@@ -244,4 +240,55 @@ func TestTokenizer_ConcurrentBatchingPropagatesError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error from failing batch, got nil")
 	}
+}
+
+func TestTokenizer_ParentContextCancelDoesNotPanicOnPartialBatches(t *testing.T) {
+	t.Setenv("TOKENIZER_EMBEDDING_CONCURRENCY", "4")
+	ctx, cancel := context.WithCancel(context.Background())
+	// Pre-canceled and mid-flight canceled cases must return context.Canceled, never panic.
+	t.Run("pre-canceled", func(t *testing.T) {
+		preCtx, preCancel := context.WithCancel(context.Background())
+		preCancel()
+		emb := &concurrentRecordingEmbedder{batchSize: 2}
+		c, err := NewTokenizerComponentWithResolver(map[string]any{
+			"search_method": []any{"embedding"},
+		}, func(_ context.Context, _, _ string) (Embedder, string, error) {
+			return emb, "emb-cancel", nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunks := []map[string]any{
+			{"id": "1", "text": "one"},
+			{"id": "2", "text": "two"},
+			{"id": "3", "text": "three"},
+		}
+		_, err = c.Invoke(preCtx, nil, map[string]any{"name": "doc.pdf", "kb_id": "kb-1", "chunks": chunks})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("mid-flight canceled", func(t *testing.T) {
+		emb := &concurrentRecordingEmbedder{
+			batchSize:     2,
+			cancelOnFirst: cancel,
+		}
+		c, err := NewTokenizerComponentWithResolver(map[string]any{
+			"search_method": []any{"embedding"},
+		}, func(_ context.Context, _, _ string) (Embedder, string, error) {
+			return emb, "emb-cancel-mid", nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunks := make([]map[string]any, 16)
+		for i := range chunks {
+			chunks[i] = map[string]any{"id": fmt.Sprintf("c-%d", i), "text": fmt.Sprintf("body-%d", i)}
+		}
+		_, err = c.Invoke(ctx, nil, map[string]any{"name": "doc.pdf", "kb_id": "kb-1", "chunks": chunks})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+	})
 }

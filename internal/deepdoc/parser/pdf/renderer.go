@@ -13,6 +13,46 @@ type PageRenderer interface {
 	Close() error
 }
 
+// PageImageCoverageInspector is an optional extension of PageRenderer or
+// PDFEngine reporting raster-image coverage on a 0-based page: maxObjRatio is
+// the largest single image object's fraction of page area and totalRatio is
+// the summed image-object fraction.
+type PageImageCoverageInspector interface {
+	PageImageCoverage(pageNum int) (maxObjRatio, totalRatio float64, err error)
+}
+
+// pageImageCoverageBytesFn is wired by renderer_pdfium.go under CGO builds so
+// callers without an open pdfiumPageRenderer can still inspect page images.
+var pageImageCoverageBytesFn func(pdfData []byte, pageNum int) (float64, float64, error)
+
+// inspectPageImageCoverage returns raster-image coverage ratios for pageNum.
+// ok is false when image presence cannot be verified (missing inspector or
+// error), in which case callers must conservatively assume images may exist.
+func inspectPageImageCoverage(engine pdf.PDFEngine, renderer PageRenderer, pageNum int) (maxObjRatio, totalRatio float64, ok bool) {
+	if insp, has := renderer.(PageImageCoverageInspector); has {
+		maxR, totR, err := insp.PageImageCoverage(pageNum)
+		if err != nil {
+			return 1, 1, false
+		}
+		return maxR, totR, true
+	}
+	if insp, has := engine.(PageImageCoverageInspector); has {
+		maxR, totR, err := insp.PageImageCoverage(pageNum)
+		if err != nil {
+			return 1, 1, false
+		}
+		return maxR, totR, true
+	}
+	if engine != nil && len(engine.RawData()) > 0 && pageImageCoverageBytesFn != nil {
+		maxR, totR, err := pageImageCoverageBytesFn(engine.RawData(), pageNum)
+		if err != nil {
+			return 1, 1, false
+		}
+		return maxR, totR, true
+	}
+	return 1, 1, false
+}
+
 // renderFn is the active page-rendering function.  It defaults to
 // fallbackRender (pure Go, engine-provided RenderPageImage).  When
 // pdfium is available (*_cgo build), renderer_pdfium.go replaces it

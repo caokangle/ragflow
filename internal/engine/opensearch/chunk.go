@@ -36,6 +36,7 @@ import (
 	"ragflow/internal/engine/types"
 
 	"github.com/bytedance/sonic"
+	"github.com/opensearch-project/opensearch-go/v4/opensearchapi"
 
 	"go.uber.org/zap"
 )
@@ -151,6 +152,28 @@ func (e *Engine) InsertChunks(ctx context.Context, chunks []map[string]interface
 // refresh=False, while the API default stays "wait_for".
 func (e *Engine) InsertChunksNoRefresh(ctx context.Context, chunks []map[string]interface{}, baseName string, datasetID string, language string) ([]string, error) {
 	return e.insertChunks(ctx, chunks, baseName, datasetID, language, "")
+}
+
+// RefreshIndex explicitly refreshes all shards of baseName so any preceding
+// InsertChunksNoRefresh writes become immediately visible to subsequent search
+// and delete_by_query operations across every shard.
+func (e *Engine) RefreshIndex(ctx context.Context, baseName string, _ string) error {
+	if strings.TrimSpace(baseName) == "" {
+		return fmt.Errorf("index name cannot be empty")
+	}
+	if e.apiClient == nil {
+		return fmt.Errorf("opensearch api client is nil")
+	}
+	_, err := e.apiClient.Indices.Refresh(ctx, &opensearchapi.IndicesRefreshReq{
+		Indices: []string{baseName},
+	})
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "index_not_found_exception") {
+			return nil
+		}
+		return fmt.Errorf("opensearch refresh index %s: %w", baseName, err)
+	}
+	return nil
 }
 
 // insertChunks is the shared bulk-insert body. An empty refresh omits the

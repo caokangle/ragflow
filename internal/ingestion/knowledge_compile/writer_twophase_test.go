@@ -11,13 +11,16 @@ import (
 
 type twoPhaseTrackingEngine struct {
 	*fakeEngine
-	mu              sync.Mutex
-	events          []string // "norefresh:<count>:<has_meta>" or "refresh:<count>:<has_meta>"
-	noRefreshActive atomic.Int32
-	refreshWhileNR  atomic.Bool
-	failNoRefreshAt int // 1-based batch index to fail, 0 = never fail
-	noRefreshCalls  atomic.Int32
-	refreshCalls    atomic.Int32
+	mu                 sync.Mutex
+	events             []string
+	noRefreshActive    atomic.Int32
+	refreshWhileNR     atomic.Bool
+	failNoRefreshAt    int // 1-based batch index to fail, 0 = never fail
+	cancelOnNoRefresh  context.CancelFunc
+	noRefreshCalls     atomic.Int32
+	insertRefreshCalls atomic.Int32
+	indexRefreshCalls  atomic.Int32
+	indexRefreshCtxErr error
 }
 
 func batchHasBuildMeta(chunks []map[string]interface{}) bool {
@@ -38,6 +41,9 @@ func (e *twoPhaseTrackingEngine) InsertChunksNoRefresh(_ context.Context, chunks
 
 	e.mu.Lock()
 	e.events = append(e.events, fmt.Sprintf("norefresh:%d:%v", len(chunks), hasMeta))
+	if e.cancelOnNoRefresh != nil && callNum == 1 {
+		e.cancelOnNoRefresh()
+	}
 	if e.failNoRefreshAt > 0 && callNum == e.failNoRefreshAt {
 		e.mu.Unlock()
 		return nil, errors.New("simulated phase-1 write failure")
@@ -49,19 +55,57 @@ func (e *twoPhaseTrackingEngine) InsertChunksNoRefresh(_ context.Context, chunks
 	return nil, nil
 }
 
+func (e *twoPhaseTrackingEngine) DeleteChunks(_ context.Context, condition map[string]interface{}, _, _ string) (int64, error) {
+	e.mu.Lock()
+	e.events = append(e.events, "delete_stale")
+	e.mu.Unlock()
+	return e.fakeEngine.DeleteChunks(context.Background(), condition, "", "")
+}
+
+func (e *twoPhaseTrackingEngine) RefreshIndex(ctx context.Context, baseName string, _ string) error {
+	if e.noRefreshActive.Load() > 0 {
+		e.refreshWhileNR.Store(true)
+	}
+	e.indexRefreshCalls.Add(1)
+	e.mu.Lock()
+	e.indexRefreshCtxErr = ctx.Err()
+	e.events = append(e.events, "refresh_index:"+baseName)
+	e.mu.Unlock()
+	return nil
+}
+
 func (e *twoPhaseTrackingEngine) InsertChunks(_ context.Context, chunks []map[string]interface{}, _, _, _ string) ([]string, error) {
 	if e.noRefreshActive.Load() > 0 {
 		e.refreshWhileNR.Store(true)
 	}
-	e.refreshCalls.Add(1)
+	e.insertRefreshCalls.Add(1)
 	hasMeta := batchHasBuildMeta(chunks)
 
 	e.mu.Lock()
-	e.events = append(e.events, fmt.Sprintf("refresh:%d:%v", len(chunks), hasMeta))
+	e.events = append(e.events, fmt.Sprintf("insert_wait_for:%d:%v", len(chunks), hasMeta))
 	for _, ck := range chunks {
 		e.fakeEngine.insertedChunks = append(e.fakeEngine.insertedChunks, ck)
 	}
 	e.mu.Unlock()
+	return nil, nil
+}
+
+// noRefresherOnlyEngine implements InsertChunksNoRefresh WITHOUT RefreshIndex.
+// WriteMergedStructure must NOT use InsertChunksNoRefresh on it because it
+// cannot uphold the full-index refresh barrier.
+type noRefresherOnlyEngine struct {
+	*fakeEngine
+	noRefreshCalls atomic.Int32
+	insertCalls    atomic.Int32
+}
+
+func (e *noRefresherOnlyEngine) InsertChunksNoRefresh(_ context.Context, chunks []map[string]interface{}, _, _, _ string) ([]string, error) {
+	e.noRefreshCalls.Add(1)
+	return nil, nil
+}
+
+func (e *noRefresherOnlyEngine) InsertChunks(_ context.Context, chunks []map[string]interface{}, _, _, _ string) ([]string, error) {
+	e.insertCalls.Add(1)
 	return nil, nil
 }
 
@@ -82,64 +126,112 @@ func makeStructureBuckets(n int) []StructureBucket {
 	return buckets
 }
 
-func TestWriteMergedStructure_TwoPhaseNoRefreshThenSingleWaitForMeta(t *testing.T) {
+func TestWriteMergedStructure_FourStepNoRefreshDeleteExplicitRefreshThenMeta(t *testing.T) {
 	eng := &twoPhaseTrackingEngine{
-		fakeEngine: &fakeEngine{engineType: "elasticsearch"},
+		fakeEngine: &fakeEngine{
+			engineType: "elasticsearch",
+			searchChunks: []map[string]interface{}{
+				{
+					"id":                            "stale_old_entity_id",
+					"compile_kwd":                   "hypergraph",
+					"compilation_template_ids":      []string{"tpl-1"},
+					"compilation_template_kind_kwd": "knowledge_graph",
+					"knowledge_graph_kwd":           "entity",
+					"name_kwd":                      "entity-0000",
+					"entity_type_kwd":               "other",
+					"content_with_weight":           `{"name":"Entity-0000","type":"other","description":"old"}`,
+					"source_doc_ids":                []string{"doc-0"},
+					"source_chunk_ids":              []string{"chunk-0"},
+				},
+			},
+		},
 	}
 	w := engineWriter{eng: eng}
-	// 450 buckets -> 3 NoRefresh data batches (200 + 200 + 50), then 1 InsertChunks (wait_for) meta batch (1).
+	// 450 buckets -> 3 NoRefresh data batches (200+200+50) -> delete stale -> explicit RefreshIndex -> 1 InsertChunks(wait_for) kg_build_meta.
 	buckets := makeStructureBuckets(450)
 	if err := w.WriteMergedStructure(context.Background(), "t1", "kb1", buckets); err != nil {
 		t.Fatalf("WriteMergedStructure: %v", err)
 	}
 
 	if got := eng.noRefreshCalls.Load(); got != 3 {
-		t.Fatalf("noRefreshCalls = %d, want 3 (450 rows / 200 batch size)", got)
+		t.Fatalf("noRefreshCalls = %d, want 3", got)
 	}
-	if got := eng.refreshCalls.Load(); got != 1 {
-		t.Fatalf("refreshCalls = %d, want exactly 1 (single final wait_for refresh)", got)
+	if got := eng.indexRefreshCalls.Load(); got != 1 {
+		t.Fatalf("indexRefreshCalls = %d, want 1 (explicit full-index refresh)", got)
+	}
+	if got := eng.insertRefreshCalls.Load(); got != 1 {
+		t.Fatalf("insertRefreshCalls = %d, want 1 (trailing kg_build_meta wait_for)", got)
 	}
 	if eng.refreshWhileNR.Load() {
-		t.Fatal("InsertChunks (wait_for) ran concurrently with InsertChunksNoRefresh; Phase 1 must settle first")
+		t.Fatal("RefreshIndex or InsertChunks ran concurrently with InsertChunksNoRefresh")
 	}
 
-	// Verify strict ordering: all 3 NoRefresh events (without kg_build_meta) happen before the single refresh event (with kg_build_meta).
-	if len(eng.events) != 4 {
-		t.Fatalf("events = %v, want 4 events", eng.events)
+	// Verify exact strict ordering: 3 norefresh -> delete_stale -> refresh_index -> insert_wait_for(kg_build_meta).
+	if len(eng.events) != 6 {
+		t.Fatalf("events = %v, want 6 events", eng.events)
 	}
 	for i := 0; i < 3; i++ {
-		if eng.events[i][:len("norefresh:")] != "norefresh:" {
-			t.Fatalf("event[%d] = %q, want norefresh batch before final refresh", i, eng.events[i])
-		}
-		if eng.events[i][len(eng.events[i])-4:] == "true" {
-			t.Fatalf("event[%d] = %q, Phase 1 batch must not contain kg_build_meta", i, eng.events[i])
+		if eng.events[i][:len("norefresh:")] != "norefresh:" || eng.events[i][len(eng.events[i])-4:] == "true" {
+			t.Fatalf("event[%d] = %q, want data-only norefresh batch", i, eng.events[i])
 		}
 	}
-	if eng.events[3] != "refresh:1:true" {
-		t.Fatalf("final event = %q, want %q", eng.events[3], "refresh:1:true")
+	if eng.events[3] != "delete_stale" {
+		t.Fatalf("event[3] = %q, want delete_stale before full-index refresh", eng.events[3])
 	}
-	if len(eng.insertedChunks) != 451 {
-		t.Fatalf("insertedChunks = %d, want 451 (450 entities + 1 kg_build_meta)", len(eng.insertedChunks))
+	if eng.events[4] != "refresh_index:ragflow_t1" {
+		t.Fatalf("event[4] = %q, want refresh_index:ragflow_t1 before kg_build_meta", eng.events[4])
+	}
+	if eng.events[5] != "insert_wait_for:1:true" {
+		t.Fatalf("event[5] = %q, want insert_wait_for:1:true (kg_build_meta last)", eng.events[5])
 	}
 }
 
-func TestWriteMergedStructure_Phase1FailureNeverWritesBuildMeta(t *testing.T) {
+func TestWriteMergedStructure_Phase1FailureRefreshesIndexWithLiveCleanupCtxAndSkipsMeta(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	eng := &twoPhaseTrackingEngine{
-		fakeEngine:      &fakeEngine{engineType: "elasticsearch"},
-		failNoRefreshAt: 2,
+		fakeEngine:        &fakeEngine{engineType: "elasticsearch"},
+		failNoRefreshAt:   2,
+		cancelOnNoRefresh: cancel, // simulate parent ctx canceled mid-write (e.g. dataset deleted!)
 	}
 	w := engineWriter{eng: eng}
 	buckets := makeStructureBuckets(450)
-	err := w.WriteMergedStructure(context.Background(), "t1", "kb1", buckets)
+	err := w.WriteMergedStructure(ctx, "t1", "kb1", buckets)
 	if err == nil {
 		t.Fatal("expected error when Phase 1 batch fails, got nil")
 	}
-	if got := eng.refreshCalls.Load(); got != 0 {
-		t.Fatalf("refreshCalls = %d, want 0 (kg_build_meta must NEVER be written after Phase 1 failure)", got)
+	// Crucial delete_by_query visibility invariant: RefreshIndex MUST run on
+	// error/cancel using a non-canceled cleanup context so consumer.go's
+	// subsequent delete_by_query sees 100% of partially written NoRefresh docs!
+	if got := eng.indexRefreshCalls.Load(); got != 1 {
+		t.Fatalf("indexRefreshCalls = %d, want 1 cleanup RefreshIndex after Phase 1 failure", got)
+	}
+	if eng.indexRefreshCtxErr != nil {
+		t.Fatalf("cleanup RefreshIndex received canceled ctx: %v", eng.indexRefreshCtxErr)
+	}
+	if got := eng.insertRefreshCalls.Load(); got != 0 {
+		t.Fatalf("insertRefreshCalls = %d, want 0 (kg_build_meta must NEVER be written after Phase 1 failure)", got)
 	}
 	for _, row := range eng.insertedChunks {
 		if row["type_kwd"] == "kg_build_meta" {
 			t.Fatalf("kg_build_meta row was written despite Phase 1 failure: %+v", row)
 		}
+	}
+}
+
+func TestWriteMergedStructure_FallsBackToInsertChunksWithoutIndexRefresher(t *testing.T) {
+	eng := &noRefresherOnlyEngine{
+		fakeEngine: &fakeEngine{engineType: "elasticsearch"},
+	}
+	w := engineWriter{eng: eng}
+	if err := w.WriteMergedStructure(context.Background(), "t1", "kb1", makeStructureBuckets(5)); err != nil {
+		t.Fatalf("WriteMergedStructure: %v", err)
+	}
+	if got := eng.noRefreshCalls.Load(); got != 0 {
+		t.Fatalf("noRefreshCalls = %d, want 0 when engine lacks RefreshIndex", got)
+	}
+	if got := eng.insertCalls.Load(); got != 2 {
+		t.Fatalf("insertCalls = %d, want 2 (data batch + meta batch)", got)
 	}
 }

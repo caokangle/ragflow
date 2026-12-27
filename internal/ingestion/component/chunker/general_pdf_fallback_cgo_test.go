@@ -49,7 +49,10 @@ func TestGeneralChunkerPDFContinuesWhenStorageResolutionFails(t *testing.T) {
 		"file_type":     "pdf",
 		"doc_id":        "doc-with-missing-storage",
 		"output_format": "json",
-		"json":          []map[string]any{{"text": "body", "doc_type_kwd": "text"}},
+		"json": []map[string]any{
+			{"text": "body", "doc_type_kwd": "text"},
+			{"text": "figure caption", "doc_type_kwd": "image", "_pdf_positions": [][]float64{{1, 10, 100, 10, 100}}},
+		},
 	})
 	if err != nil {
 		t.Fatalf("GeneralChunker.Invoke: %v", err)

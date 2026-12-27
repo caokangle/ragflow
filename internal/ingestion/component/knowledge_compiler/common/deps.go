@@ -126,12 +126,6 @@ type Embedder interface {
 	Dimensions() int
 }
 
-// TokenUsageReporter is an optional extension of Embedder that reports the
-// cumulative embedding input tokens consumed by Encode calls.
-type TokenUsageReporter interface {
-	TokensUsed() int64
-}
-
 // Tokenizer estimates token counts for budget packing.
 type Tokenizer interface {
 	NumTokens(text string) int

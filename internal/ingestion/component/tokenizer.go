@@ -427,17 +427,14 @@ func (c *TokenizerComponent) Invoke(ctx context.Context, db *gorm.DB, inputs map
 		"chunks": schema.ChunkDocsToMaps(chunks),
 	}
 	copyPipelineControlValues(out, inputs)
-	upstreamTokens, hasUpstreamTokens := readTokenizerUpstreamEmbeddingTokens(inputs)
 
 	if shouldHaveEmbedding(c.param.SearchMethod, kbID) {
 		chunks, tokenCount, err := c.embedChunks(ctx, tenantID, kbID, name, chunks, chunkcache.Client())
 		if err != nil {
 			return nil, err
 		}
-		out["embedding_token_consumption"] = upstreamTokens + tokenCount
+		out["embedding_token_consumption"] = tokenCount
 		out["chunks"] = schema.ChunkDocsToMaps(chunks)
-	} else if hasUpstreamTokens && upstreamTokens > 0 {
-		out["embedding_token_consumption"] = upstreamTokens
 	}
 	if err := validateTokenizerOutputs(chunks, c.param.SearchMethod, c.param.Fields, kbID); err != nil {
 		return nil, err
@@ -459,47 +456,6 @@ func tokenizerEmbeddingConcurrency() int {
 		}
 	}
 	return defaultTokenizerEmbeddingConcurrency
-}
-
-func readTokenizerUpstreamEmbeddingTokens(inputs map[string]any) (int, bool) {
-	if inputs == nil {
-		return 0, false
-	}
-	raw, exists := inputs["embedding_token_consumption"]
-	if !exists || raw == nil {
-		return 0, false
-	}
-	switch v := raw.(type) {
-	case int:
-		if v < 0 {
-			return 0, true
-		}
-		return v, true
-	case int64:
-		if v < 0 {
-			return 0, true
-		}
-		return int(v), true
-	case float64:
-		if v < 0 {
-			return 0, true
-		}
-		return int(v), true
-	default:
-		return 0, false
-	}
-}
-
-// hasPrecomputedCompiledVector reports whether ck is a compiled knowledge row
-// (carrying a non-empty compile_kwd) that already has a valid non-empty vector
-// computed upstream by the Compiler component. Reusing it avoids duplicate
-// embedding calls while preserving the Compiler's exact vector.
-func hasPrecomputedCompiledVector(ck schema.ChunkDoc) bool {
-	compileKwd, ok := ck.GetExtraString("compile_kwd")
-	if !ok || strings.TrimSpace(compileKwd) == "" {
-		return false
-	}
-	return hasEmbeddingVector(ck)
 }
 
 func copyPipelineControlValues(output, input map[string]any) {
@@ -562,12 +518,6 @@ func (c *TokenizerComponent) embedChunks(ctx context.Context, tenantID, kbID, na
 	// text for non-empty input.
 	emptyAfterTrim := 0
 	for i, ck := range chunks {
-		// Compiled knowledge rows (compile_kwd != "") already carry vectors
-		// computed by the upstream Compiler; reuse them directly instead of
-		// re-embedding the same rows a second time.
-		if hasPrecomputedCompiledVector(ck) {
-			continue
-		}
 		raw := concatFields(ck, c.param.Fields)
 		// parity: strip table-structure tags
 		// before the emptiness check and embed the stripped text, so an
@@ -751,7 +701,10 @@ func (c *TokenizerComponent) embedChunks(ctx context.Context, tenantID, kbID, na
 				go func() {
 					defer wg.Done()
 					for b := range batchCh {
-						if batchCtx.Err() != nil {
+						if err := batchCtx.Err(); err != nil {
+							errOnce.Do(func() {
+								firstErr = err
+							})
 							return
 						}
 						if err := runBatch(batchCtx, b); err != nil {
@@ -770,8 +723,19 @@ func (c *TokenizerComponent) embedChunks(ctx context.Context, tenantID, kbID, na
 			}
 		}
 
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
 		allResults = make([]EmbeddingResult, 0, len(allInputs))
-		for _, batchResults := range slotResults {
+		for b, batchResults := range slotResults {
+			start := b * batchSize
+			expected := batchSize
+			if start+expected > len(allInputs) {
+				expected = len(allInputs) - start
+			}
+			if len(batchResults) != expected {
+				return nil, 0, fmt.Errorf("tokenizer: incomplete embedding batch %d (%d/%d vectors)", b+1, len(batchResults), expected)
+			}
 			for _, result := range batchResults {
 				tokenCount += result.TokenCount
 			}
@@ -782,9 +746,15 @@ func (c *TokenizerComponent) embedChunks(ctx context.Context, tenantID, kbID, na
 
 	contentResults := allResults
 	if includeTitle {
+		if len(allResults) == 0 {
+			return nil, 0, fmt.Errorf("tokenizer: missing title embedding vector")
+		}
 		titleVec = allResults[0].Vector
 		hasTitleVec = true
 		contentResults = allResults[1:]
+	}
+	if len(contentResults) != len(texts) {
+		return nil, 0, fmt.Errorf("tokenizer: embedding count mismatch (%d vs %d)", len(contentResults), len(texts))
 	}
 
 	titleWeight := c.param.FilenameEmbdWeight

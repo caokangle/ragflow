@@ -137,11 +137,7 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 			promptOverhead = t
 		}
 	}
-	modelContextLen := deps.ModelContextLen
-	if override := appcommon.GetEnvInt("KC_DEFAULT_CONTEXT_LENGTH", 0); override > 0 {
-		modelContextLen = override
-	}
-	budget := structureInputBudget(modelContextLen, promptOverhead)
+	budget := structureInputBudget(deps.ModelContextLen, promptOverhead)
 	if budget <= 0 {
 		// Model window unknown (the wiring did not set it): keep the historic
 		// conservative constant rather than guessing a large window.
@@ -158,10 +154,14 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 	runtime.ReportProgressMessage(ctx, "Compiler", fmt.Sprintf(
 		"%s-template: %d chunk(s) -> %d batch(es)", compileType, len(inputs.Chunks), len(batches)))
 	// Extraction and embedding are two phases (upstream): the pool workers only
-	// extract; pre-merge and buildPreMergedRows (which calls Embed.Encode) run
-	// afterwards so embedding batch jobs are never nested inside a compiler-pool
-	// worker.
+	// extract; buildRows (which calls Embed.Encode) runs serially afterwards so
+	// embedding batch jobs are never nested inside a compiler-pool worker.
+	type extractedBatch struct {
+		nodes, edges []map[string]any
+		batchIDs     []string
+	}
 	extracted := make([]extractedBatch, len(batches))
+	perBatch := make([][]common.Product, len(batches))
 	jobs := make([]func() error, 0, len(batches))
 	// The progress callback is supplied by the caller and is not required to be
 	// goroutine-safe; pool workers report out of order, so serialise it.
@@ -223,56 +223,79 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 		return common.Outputs{}, err
 	}
 	mapWindow.Report(ctx, 1)
-	// Pre-merge same-name entities and exact-signature relations across all
-	// extracted batches before embedding so duplicate occurrences are embedded
-	// once in full concurrent batches instead of re-embedded serially at batch=1
-	// inside deduper.Add.
-	preMergedSpecs, preMergedAliases, preMergedDuplicates := preMergeExtractedBatches(cfg, extracted)
-	embedStart := time.Now()
-	rows, err := buildPreMergedRows(ctx, deps, cfg, preMergedSpecs)
-	if err != nil {
-		return common.Outputs{}, err
+	// Embed each extracted batch serially after all MAP jobs have returned.
+	// This avoids nesting Embed.Encode (and its batch jobs) inside a worker
+	// already occupied by the shared compiler pool.
+	// Batches whose chunks carried no text never reach buildRows. Count only
+	// the batches that will actually embed so the position reaches its total.
+	embeddable := 0
+	for _, result := range extracted {
+		if len(result.batchIDs) > 0 {
+			embeddable++
+		}
 	}
-	rowCount := len(rows)
-	if rowCount > 0 {
-		remainingWindow.Sub(0, 4).WithPhase("batch:embed").ReportPosition(ctx, 1, 1)
+	embedStart := time.Now()
+	rowCount := 0
+	embedded := 0
+	for i, result := range extracted {
+		if len(result.batchIDs) == 0 {
+			continue
+		}
+		rows, err := buildRows(ctx, deps, cfg, result.nodes, result.edges, result.batchIDs)
+		if err != nil {
+			return common.Outputs{}, err
+		}
+		perBatch[i] = rows
+		rowCount += len(rows)
+		embedded++
+		// Report the embed batch position (not a row count, which is unknown
+		// before the loop), counting only batches that actually embed.
+		remainingWindow.Sub(0, 4).WithPhase("batch:embed").ReportPosition(ctx, uint32(embedded), uint32(embeddable))
+		runtime.ReportProgressMessage(ctx, "Compiler", fmt.Sprintf(
+			"%s-template: embedded batch %d/%d (%d rows so far)", compileType, embedded, embeddable, rowCount))
 	}
 	embedMS := time.Since(embedStart).Milliseconds()
 	runtime.ReportProgressMessage(ctx, "Compiler", fmt.Sprintf(
-		"%s-template: embedded %d pre-merged row(s) (%d exact duplicates folded); deduplicating",
-		compileType, rowCount, preMergedDuplicates))
+		"%s-template: deduplicating %d row(s)", compileType, rowCount))
 
 	remainingWindow.Sub(0, 4).Report(ctx, 1)
 	// ---- DEDUP ----
-	// Sequential in first-seen order so merge outcomes are deterministic and
-	// match _struct_local_dedup (which folds docs in list order).
+	// Sequential in batch order so merge outcomes are deterministic and match
+	// _struct_local_dedup (which folds docs in list order). Exact-name entity
+	// merges defer re-embedding until FlushPendingReembeds runs one batched
+	// Encode call over all surviving merged entities.
 	dedupStart := time.Now()
 	srcField, tgtField := RelationMemberFields(cfg.ParserConfig)
 	decider := NewLLMMergeDecider(deps.Chat, llmID, deps.Embed, param.SimilarityThreshold)
 	decider.SetRelationMembers(srcField, tgtField)
-	for alias, canonical := range preMergedAliases {
-		decider.recordAlias(alias, canonical)
-	}
+	decider.SetDeferExactNameReembed(true)
 	deduper := NewGroupedDeduper(decider)
 	dedupDone := remainingWindow.Sub(1, 4).WithPhase("row:dedup").Counter(ctx, rowCount)
-	for _, row := range rows {
-		if err := deduper.Add(ctx, row); err != nil {
-			return common.Outputs{}, err
+	for _, rows := range perBatch {
+		for _, row := range rows {
+			if err := deduper.Add(ctx, row); err != nil {
+				return common.Outputs{}, err
+			}
+			dedupDone()
 		}
-		dedupDone()
+	}
+	if err := deduper.FlushPendingReembeds(ctx, deps.Embed); err != nil {
+		return common.Outputs{}, err
 	}
 	remainingWindow.Sub(1, 4).Report(ctx, 1)
 	if err := deduper.RewriteRelations(ctx, decider.Aliases(), deps.Embed); err != nil {
 		return common.Outputs{}, err
 	}
+	if err := deduper.FlushPendingReembeds(ctx, deps.Embed); err != nil {
+		return common.Outputs{}, err
+	}
 	remainingWindow.Sub(2, 4).Report(ctx, 1)
 	stats := deduper.Stats()
-	totalDuplicatesDropped := preMergedDuplicates + stats.DuplicatesDropped
 	prods := filterSelfLoopRelations(deduper.Rows())
 	dedupMS := time.Since(dedupStart).Milliseconds()
 	runtime.ReportProgressMessage(ctx, "Compiler", fmt.Sprintf(
 		"%s-template: dedup done: %d row(s), %d duplicate(s) dropped",
-		compileType, len(prods), totalDuplicatesDropped))
+		compileType, len(prods), stats.DuplicatesDropped))
 
 	// ---- KIND POST-PROCESSING ----
 	// Chain relations must form a strict linear chain.
@@ -319,7 +342,7 @@ func Run(ctx context.Context, deps common.Deps, param common.Param, inputs commo
 
 	out := common.Outputs{
 		Products:          products,
-		DuplicatesDropped: totalDuplicatesDropped,
+		DuplicatesDropped: stats.DuplicatesDropped,
 	}
 	return out, nil
 }

@@ -842,10 +842,12 @@ func newKnowledgeCompilerDepsResolver() kc.DepsResolver {
 			// Keep the fall-through path below for ModelContextLen resolution so
 			// both explicit and default model refs share one context-window path.
 		}
-		// Resolve the chat model's context window (catalog context_length ->
-		// safe custom-model fallback from tenant_model/tenant_llm max_tokens
-		// capped at 32768 -> DefaultLLMContextLength, with KC_DEFAULT_CONTEXT_LENGTH
-		// env override).
+		// Resolve the chat model's context window:
+		//  1. Static model catalog context_length (strictly by provider+name).
+		//  2. Otherwise custom model max_tokens (tenant_model extra or tenant_llm):
+		//     <= 8192 preserved verbatim (protecting 4K models), > 8192 capped at
+		//     KC_MAX_INFERRED_CONTEXT_LENGTH (default 32768, clamped [8192, 65536]).
+		//  3. Otherwise kc.DefaultLLMContextLength (8192).
 		modelInfo, contextLengthErr := modelFactory.ResolveInfo(permission.WithTenantID(modelCtx, tenantID), entity.ModelTypeChat, llmID)
 		var resolvedInfo *models.ModelInfo
 		if contextLengthErr == nil {
@@ -1026,65 +1028,82 @@ const kcChatAttemptTimeout = 20 * time.Minute
 // kcChatRetryDelay is the initial exponential-backoff delay between retries.
 const kcChatRetryDelay = 2 * time.Second
 
-// kcFallbackMaxContextLength caps the context window recovered from a custom
-// model's persisted max_tokens (e.g. 131072) when the static model catalog has
-// no context_length entry. 32768 yields ~15K input tokens per structure
-// extraction batch (50% utilization minus prompt overhead), compressing batch
-// counts while preventing huge 128K prompts from truncating JSON responses.
-const kcFallbackMaxContextLength = 32768
+const (
+	// Bounds for capping inferred context lengths recovered from custom models'
+	// persisted max_tokens when the static model catalog has no context_length.
+	kcMinInferredContextCap     = kc.DefaultLLMContextLength // 8192
+	kcDefaultInferredContextCap = 32768
+	kcMaxInferredContextCap     = 65536
+)
+
+func inferredContextLengthCap() int {
+	capVal := appcommon.GetEnvInt("KC_MAX_INFERRED_CONTEXT_LENGTH", kcDefaultInferredContextCap)
+	if capVal < kcMinInferredContextCap {
+		return kcMinInferredContextCap
+	}
+	if capVal > kcMaxInferredContextCap {
+		return kcMaxInferredContextCap
+	}
+	return capVal
+}
 
 // resolveCompilerContextLength determines the chat-model context window for
 // knowledge compilation:
-//  1. KC_DEFAULT_CONTEXT_LENGTH env var (> 0) overrides everything when set.
-//  2. Static catalog context_length (when present on modelInfo) is used as-is.
-//  3. Custom models without a static catalog context_length fall back to
-//     tenant_model/tenant_llm max_tokens capped at kcFallbackMaxContextLength
-//     (32768) when > DefaultLLMContextLength (8192).
-//  4. Otherwise falls back to kc.DefaultLLMContextLength (8192).
+//  1. If the raw static model catalog has an explicit context_length for the
+//     exact (provider, modelName), return it verbatim (env caps never override
+//     known catalog models).
+//  2. Otherwise (custom model without static catalog context_length), inspect
+//     persisted max_tokens for that exact tenant model (tenant_model extra ->
+//     catalog max_tokens -> tenant_llm scoped by exact tenant/factory/name):
+//     - <= 8192: return max_tokens verbatim so small-window (e.g. 4K) models
+//       are never inflated above their real limit;
+//     - > 8192: return min(max_tokens, cap), where cap defaults to 32768 and
+//       can be tuned via KC_MAX_INFERRED_CONTEXT_LENGTH within [8192, 65536].
+//  3. Otherwise fall back to kc.DefaultLLMContextLength (8192).
 func resolveCompilerContextLength(ctx context.Context, db *gorm.DB, tenantID, llmID string, modelInfo *models.ModelInfo) int {
-	if override := appcommon.GetEnvInt("KC_DEFAULT_CONTEXT_LENGTH", 0); override > 0 {
-		return override
+	if staticCtx := lookupStaticCatalogContextLength(modelInfo); staticCtx > 0 {
+		return staticCtx
 	}
+
+	// Custom model not present in static catalog (or catalog has no context_length).
+	// modelInfo.ContextLength may carry tenant_model.extra.max_tokens populated by
+	// ModelFactory for this exact resolved tenant model.
+	var maxTokens int
 	if modelInfo != nil && modelInfo.ContextLength > 0 {
-		if hasStaticCatalogContextLength(modelInfo) {
-			return modelInfo.ContextLength
-		}
-		// Custom model whose ContextLength came from tenant_model.extra.max_tokens:
-		// cap above kcFallbackMaxContextLength so 128K custom models do not send
-		// unbounded prompts that truncate structured JSON replies.
-		if modelInfo.ContextLength > kcFallbackMaxContextLength {
-			return kcFallbackMaxContextLength
-		}
-		return modelInfo.ContextLength
+		maxTokens = modelInfo.ContextLength
+	} else if modelInfo != nil && modelInfo.Catalog != nil && modelInfo.Catalog.MaxTokens != nil && *modelInfo.Catalog.MaxTokens > 0 {
+		maxTokens = *modelInfo.Catalog.MaxTokens
+	} else {
+		maxTokens = lookupTenantLLMMaxTokens(ctx, db, tenantID, llmID, modelInfo)
 	}
-	if modelInfo != nil && modelInfo.Catalog != nil && modelInfo.Catalog.MaxTokens != nil && *modelInfo.Catalog.MaxTokens > kc.DefaultLLMContextLength {
-		return min(*modelInfo.Catalog.MaxTokens, kcFallbackMaxContextLength)
-	}
-	if maxTokens := lookupTenantLLMMaxTokens(ctx, db, tenantID, llmID, modelInfo); maxTokens > kc.DefaultLLMContextLength {
-		return min(maxTokens, kcFallbackMaxContextLength)
+
+	if maxTokens > 0 {
+		if maxTokens <= kc.DefaultLLMContextLength {
+			return maxTokens
+		}
+		return min(maxTokens, inferredContextLengthCap())
 	}
 	return kc.DefaultLLMContextLength
 }
 
-func hasStaticCatalogContextLength(modelInfo *models.ModelInfo) bool {
-	if modelInfo == nil {
-		return false
+// lookupStaticCatalogContextLength queries the raw static provider catalog by
+// exact (provider, modelName) without cross-provider aliasing or tenant overrides.
+func lookupStaticCatalogContextLength(modelInfo *models.ModelInfo) int {
+	if modelInfo == nil || strings.TrimSpace(modelInfo.ProviderName) == "" || strings.TrimSpace(modelInfo.Name) == "" {
+		return 0
 	}
 	pm := dao.GetModelProviderManager()
 	if pm == nil {
-		return false
+		return 0
 	}
-	if modelInfo.ProviderName != "" && modelInfo.Name != "" {
-		if cat, err := pm.GetModelByName(models.CatalogProviderName(modelInfo.ProviderName), modelInfo.Name); err == nil && cat != nil && cat.ContextLength != nil && *cat.ContextLength > 0 {
-			return true
-		}
+	cat, err := pm.GetModelByName(models.CatalogProviderName(modelInfo.ProviderName), modelInfo.Name)
+	if err != nil || cat == nil {
+		return 0
 	}
-	if modelInfo.Name != "" {
-		if cat := pm.GetModelByNameOrAlias(modelInfo.Name); cat != nil && cat.ContextLength != nil && *cat.ContextLength > 0 {
-			return true
-		}
+	if cat.ContextLength != nil && *cat.ContextLength > 0 {
+		return *cat.ContextLength
 	}
-	return false
+	return 0
 }
 
 func lookupTenantLLMMaxTokens(ctx context.Context, db *gorm.DB, tenantID, llmID string, modelInfo *models.ModelInfo) int {
@@ -1095,45 +1114,43 @@ func lookupTenantLLMMaxTokens(ctx context.Context, db *gorm.DB, tenantID, llmID 
 	if !scoped.Migrator().HasTable("tenant_llm") {
 		return 0
 	}
-	candidates := make([]string, 0, 3)
-	addCandidate := func(s string) {
-		s = strings.TrimSpace(s)
-		if s == "" {
-			return
-		}
-		for _, existing := range candidates {
-			if existing == s {
-				return
-			}
-		}
-		candidates = append(candidates, s)
-	}
-	if modelInfo != nil {
-		addCandidate(modelInfo.Name)
-	}
-	addCandidate(llmID)
-	if idx := strings.Index(llmID, "@"); idx > 0 {
-		addCandidate(llmID[:idx])
-	}
-	if len(candidates) == 0 {
-		return 0
-	}
 
 	var row struct {
 		MaxTokens int64 `gorm:"column:max_tokens"`
 	}
-	if modelInfo != nil && strings.TrimSpace(modelInfo.ProviderName) != "" {
+	// When modelInfo gives the exact provider and model name, query strictly
+	// within that (tenant_id, llm_factory, llm_name) — never mix across factories.
+	if modelInfo != nil && strings.TrimSpace(modelInfo.ProviderName) != "" && strings.TrimSpace(modelInfo.Name) != "" {
 		if err := scoped.Table("tenant_llm").
-			Select("COALESCE(MAX(max_tokens), 0) AS max_tokens").
-			Where("tenant_id = ? AND status = ? AND llm_factory = ? AND llm_name IN ?", tenantID, "1", modelInfo.ProviderName, candidates).
+			Select("max_tokens").
+			Where("tenant_id = ? AND status = ? AND llm_factory = ? AND llm_name = ?",
+				tenantID, "1", strings.TrimSpace(modelInfo.ProviderName), strings.TrimSpace(modelInfo.Name)).
+			Order("max_tokens ASC").
+			Limit(1).
 			Scan(&row).Error; err == nil && row.MaxTokens > 0 {
 			return int(row.MaxTokens)
 		}
+		return 0
 	}
-	if err := scoped.Table("tenant_llm").
-		Select("COALESCE(MAX(max_tokens), 0) AS max_tokens").
-		Where("tenant_id = ? AND status = ? AND llm_name IN ?", tenantID, "1", candidates).
-		Scan(&row).Error; err == nil && row.MaxTokens > 0 {
+
+	// Fallback only when ResolveInfo failed and ProviderName is unknown: match
+	// exact llm_name (or name@factory parsed from composite llmID).
+	name := strings.TrimSpace(llmID)
+	factory := ""
+	if idx := strings.LastIndex(name, "@"); idx > 0 {
+		factory = strings.TrimSpace(name[idx+1:])
+		name = strings.TrimSpace(name[:idx])
+	}
+	if name == "" {
+		return 0
+	}
+	q := scoped.Table("tenant_llm").
+		Select("max_tokens").
+		Where("tenant_id = ? AND status = ? AND llm_name = ?", tenantID, "1", name)
+	if factory != "" {
+		q = q.Where("llm_factory = ?", factory)
+	}
+	if err := q.Order("max_tokens ASC").Limit(1).Scan(&row).Error; err == nil && row.MaxTokens > 0 {
 		return int(row.MaxTokens)
 	}
 	return 0
@@ -1147,7 +1164,6 @@ type kcEmbedder struct {
 	embdID   string
 	db       *gorm.DB
 	dim      atomic.Int64
-	tokens   atomic.Int64
 }
 
 func (e *kcEmbedder) Encode(ctx context.Context, texts []string) ([][]float32, error) {
@@ -1160,29 +1176,22 @@ func (e *kcEmbedder) Encode(ctx context.Context, texts []string) ([][]float32, e
 	// one — hence the shared failover canRetry predicate. An empty
 	// embdID resolves the tenant default (never a group reference), so the
 	// failover call degrades to a plain resolve+invoke.
-	var (
-		out       [][]float32
-		runTokens int64
-	)
+	var out [][]float32
 	err := dao.InvokeWithGroupFailover(ctx, e.db, e.tenantID, entity.ModelTypeEmbedding, e.embdID,
 		func(ctx context.Context) (*models.EmbeddingModel, error) {
 			return e.resolveModel(ctx)
 		}, nil,
 		func(ctx context.Context, mdl *models.EmbeddingModel) error {
-			embeds, tokens, runErr := kcEncodeBatches(ctx, mdl, texts)
+			embeds, runErr := kcEncodeBatches(ctx, mdl, texts)
 			if runErr != nil {
 				return runErr
 			}
 			out = embeds
-			runTokens = tokens
 			return nil
 		}, func(m *models.EmbeddingModel) string { return m.ModelID },
 		service.AuxChatFailoverCanRetry)
 	if err != nil {
 		return nil, err
-	}
-	if runTokens > 0 {
-		e.tokens.Add(runTokens)
 	}
 	// Derive the vector dimension from the first non-empty vector.
 	for _, vec := range out {
@@ -1194,10 +1203,6 @@ func (e *kcEmbedder) Encode(ctx context.Context, texts []string) ([][]float32, e
 	return out, nil
 }
 
-// TokensUsed returns the cumulative embedding input tokens consumed by all
-// successful Encode calls on this embedder.
-func (e *kcEmbedder) TokensUsed() int64 { return e.tokens.Load() }
-
 // kcEncodeBatches slices inputs into per-provider batches: providers cap the
 // per-request input count and reject larger batches rather than chunking
 // internally. The batch size is resolved from the model's capability
@@ -1205,12 +1210,11 @@ func (e *kcEmbedder) TokensUsed() int64 { return e.tokens.Load() }
 // EmbeddingModel.ResolveBatchSize, which falls back to a conservative default.
 // Batches are fanned out on the dedicated compiler embed pool and concatenated
 // back in input order.
-func kcEncodeBatches(ctx context.Context, mdl *models.EmbeddingModel, texts []string) ([][]float32, int64, error) {
+func kcEncodeBatches(ctx context.Context, mdl *models.EmbeddingModel, texts []string) ([][]float32, error) {
 	config := &models.EmbeddingConfig{}
 	batchSize := mdl.ResolveBatchSize()
 	numBatches := (len(texts) + batchSize - 1) / batchSize
 	slots := make([][][]float32, numBatches) // per-batch vector lists, distinct indices => no race
-	batchTokens := make([]int64, numBatches) // per-batch token counts, distinct indices => no race
 	jobs := make([]knowledge_compile.CompilerJob, 0, numBatches)
 	for b := 0; b < numBatches; b++ {
 		b := b
@@ -1227,17 +1231,9 @@ func kcEncodeBatches(ctx context.Context, mdl *models.EmbeddingModel, texts []st
 			// Embed inside the model's window: compile products include the summaries
 			// and entity descriptions that feed the nav index, and an over-window input
 			// is a hard 400/20015 that fails the whole batch instead of being trimmed.
-			usage := &appcommon.ModelUsage{StartAt: time.Now()}
-			embeds, jobErr := mdl.Embed(ctx, models.EmbedRequest{Texts: batchTexts}, config, usage)
+			embeds, jobErr := mdl.Embed(ctx, models.EmbedRequest{Texts: batchTexts}, config, nil)
 			if jobErr != nil {
 				return fmt.Errorf("knowledge_compiler: embed: %w", jobErr)
-			}
-			tokens := usage.InputTokens
-			if tokens <= 0 && usage.TotalTokens > 0 {
-				tokens = usage.TotalTokens
-			}
-			if tokens > 0 {
-				batchTokens[b] = int64(tokens)
 			}
 			vecs := make([][]float32, len(embeds))
 			for i, v := range embeds {
@@ -1248,16 +1244,14 @@ func kcEncodeBatches(ctx context.Context, mdl *models.EmbeddingModel, texts []st
 		})
 	}
 	if err := knowledge_compile.SubmitCompilerEmbedJobs(ctx, jobs); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
-	// Flatten in input order and sum batch token consumption.
+	// Flatten in input order.
 	out := make([][]float32, 0, len(texts))
-	var totalTokens int64
-	for b, slot := range slots {
+	for _, slot := range slots {
 		out = append(out, slot...)
-		totalTokens += batchTokens[b]
 	}
-	return out, totalTokens, nil
+	return out, nil
 }
 
 // resolveModel returns the embedding model to embed with. It prefers the

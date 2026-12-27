@@ -60,6 +60,7 @@ func positionedCropChunk(t *testing.T, text string, page int) schema.ChunkDoc {
 }
 
 func TestCropImageChunksReportsImageCropDetail(t *testing.T) {
+	t.Setenv("RAGFLOW_PDF_CROP_TEXT_CHUNKS", "true")
 	rec := &cropDetailRecorder{}
 	ctx := rec.context(t)
 
@@ -99,6 +100,7 @@ func TestCropImageChunksReportsImageCropDetail(t *testing.T) {
 // chunks. A fixture where half the chunks have no positions distinguishes the
 // correct implementation from one that reports len(chunks).
 func TestCropImageChunksDetailTotalIsCandidateCount(t *testing.T) {
+	t.Setenv("RAGFLOW_PDF_CROP_TEXT_CHUNKS", "true")
 	rec := &cropDetailRecorder{}
 	ctx := rec.context(t)
 
