@@ -197,6 +197,11 @@ func TestProcessPage_SkipElectronicOCRDetectToggle(t *testing.T) {
 			pdf.TextChar{X0: 100, X1: 240, Top: 300, Bottom: 315, Text: "LeftColumnNormalText", FontName: "ABCDEF+SharedFont", PageNumber: 0},
 			pdf.TextChar{X0: 340, X1: 390, Top: 300, Bottom: 315, Text: "!!!!!!", FontName: "ABCDEF+SharedFont", PageNumber: 0},
 		)
+		// Same garbled box split across two adjacent subset fonts (3+3 exclamation marks = 6 >= 5).
+		sameLineAdjacentDualSubsetGarbled := append(append([]pdf.TextChar(nil), cleanChars...),
+			pdf.TextChar{X0: 100, X1: 128, Top: 300, Bottom: 315, Text: "!!!", FontName: "ABCDEF+BrokenA", PageNumber: 0},
+			pdf.TextChar{X0: 130, X1: 158, Top: 300, Bottom: 315, Text: "!!!", FontName: "GHIJKL+BrokenB", PageNumber: 0},
+		)
 
 		for _, tc := range []struct {
 			name     string
@@ -237,6 +242,10 @@ func TestProcessPage_SkipElectronicOCRDetectToggle(t *testing.T) {
 			{
 				name:  "same line two-column gap: left column does not dilute right column garbled run",
 				chars: sameLineTwoColumnGap,
+			},
+			{
+				name:  "same line adjacent dual subset fonts: 3+3 garbled run stays detected",
+				chars: sameLineAdjacentDualSubsetGarbled,
 			},
 			{
 				name:   "raster image inspection error fails safe to OCRDetect",

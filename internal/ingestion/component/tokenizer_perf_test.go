@@ -285,9 +285,9 @@ func TestTokenizer_ParentContextCancelDoesNotPanicOnPartialBatches(t *testing.T)
 		t.Setenv("TOKENIZER_EMBEDDING_CONCURRENCY", "4")
 		emb := &concurrentRecordingEmbedder{
 			batchSize:        2,
-			delay:            15 * time.Millisecond,
+			delay:            10 * time.Millisecond,
 			cancelOnFirst:    cancel,
-			cancelAfterCalls: 3, // call 1 = title succeeds, call 2 = content batch 1 succeeds, call 3 = content batch cancels ctx
+			cancelAfterCalls: 6, // call 1 = title, calls 2..5 = first wave of 4 content batches, call 6 cancels after >=1 content batch finishes
 		}
 		c, err := NewTokenizerComponentWithResolver(map[string]any{
 			"search_method": []any{"embedding"},
@@ -305,8 +305,14 @@ func TestTokenizer_ParentContextCancelDoesNotPanicOnPartialBatches(t *testing.T)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("err = %v, want context.Canceled", err)
 		}
-		if got := emb.callCount.Load(); got < 3 {
-			t.Fatalf("callCount = %d, want >= 3 (title + concurrent content batches)", got)
+		if got := emb.callCount.Load(); got < 6 {
+			t.Fatalf("callCount = %d, want >= 6 (title + at least 1 completed content batch before cancel)", got)
+		}
+		emb.mu.Lock()
+		completedCalls := len(emb.calls)
+		emb.mu.Unlock()
+		if completedCalls < 2 {
+			t.Fatalf("completed Encode calls = %d, want >= 2 (title + >=1 content batch)", completedCalls)
 		}
 	})
 }

@@ -388,8 +388,8 @@ func charScale(c pdf.TextChar) float64 {
 	return h
 }
 
-func sameSubsetRunSegment(prev, cur pdf.TextChar) bool {
-	if cur.FontName != prev.FontName {
+func sameSubsetRunSegment(prev, cur pdf.TextChar, splitByFontName bool) bool {
+	if splitByFontName && cur.FontName != prev.FontName {
 		return false
 	}
 	ref := charScale(prev)
@@ -405,7 +405,17 @@ func sameSubsetRunSegment(prev, cur pdf.TextChar) bool {
 	return true
 }
 
+// hasGarbledSubsetFontRun checks both:
+//  1. contiguous subset-font spans split only on non-subset fonts or wide
+//     horizontal gaps (catches adjacent multi-subset garbled runs such as
+//     3+3 exclamation marks across two broken subset fonts), and
+//  2. spans further split on concrete FontName changes (prevents a normal
+//     subset font on the same line from diluting an adjacent broken subset font).
 func hasGarbledSubsetFontRun(line []pdf.TextChar) bool {
+	return hasGarbledSubsetFontRunMode(line, false) || hasGarbledSubsetFontRunMode(line, true)
+}
+
+func hasGarbledSubsetFontRunMode(line []pdf.TextChar, splitByFontName bool) bool {
 	var run []pdf.TextChar
 	checkRun := func() bool {
 		if len(run) == 0 {
@@ -450,7 +460,7 @@ func hasGarbledSubsetFontRun(line []pdf.TextChar) bool {
 			run = run[:0]
 			continue
 		}
-		if len(run) > 0 && !sameSubsetRunSegment(run[len(run)-1], c) {
+		if len(run) > 0 && !sameSubsetRunSegment(run[len(run)-1], c, splitByFontName) {
 			if checkRun() {
 				return true
 			}
