@@ -380,6 +380,31 @@ func canSkipElectronicOCRDetect(chars []pdf.TextChar) bool {
 	return true
 }
 
+func charScale(c pdf.TextChar) float64 {
+	h := c.Bottom - c.Top
+	if c.FontSize > h {
+		h = c.FontSize
+	}
+	return h
+}
+
+func sameSubsetRunSegment(prev, cur pdf.TextChar) bool {
+	if cur.FontName != prev.FontName {
+		return false
+	}
+	ref := charScale(prev)
+	if s := charScale(cur); s > ref {
+		ref = s
+	}
+	if ref > 0 {
+		dx := cur.X0 - prev.X1
+		if dx > 2*ref || cur.X0 < prev.X0-ref {
+			return false
+		}
+	}
+	return true
+}
+
 func hasGarbledSubsetFontRun(line []pdf.TextChar) bool {
 	var run []pdf.TextChar
 	checkRun := func() bool {
@@ -418,14 +443,20 @@ func hasGarbledSubsetFontRun(line []pdf.TextChar) bool {
 		return util.IsGarbledByFontEncoding(expanded, 5)
 	}
 	for _, c := range line {
-		if util.HasSubsetFontPrefix(c.FontName) {
-			run = append(run, c)
+		if !util.HasSubsetFontPrefix(c.FontName) {
+			if checkRun() {
+				return true
+			}
+			run = run[:0]
 			continue
 		}
-		if checkRun() {
-			return true
+		if len(run) > 0 && !sameSubsetRunSegment(run[len(run)-1], c) {
+			if checkRun() {
+				return true
+			}
+			run = run[:0]
 		}
-		run = run[:0]
+		run = append(run, c)
 	}
 	return checkRun()
 }

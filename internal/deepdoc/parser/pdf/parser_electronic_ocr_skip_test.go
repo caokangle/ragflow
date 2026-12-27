@@ -187,6 +187,16 @@ func TestProcessPage_SkipElectronicOCRDetectToggle(t *testing.T) {
 		localSubsetGarbled := append(append([]pdf.TextChar(nil), cleanChars...), pdf.TextChar{
 			X0: 100, X1: 180, Top: 300, Bottom: 315, Text: "!!!!!$$$???", FontName: "ABCDEF+BrokenFont", PageNumber: 0,
 		})
+		// Same visual line, different subset fonts: left column normal text must not dilute right-side garbled font run.
+		sameLineDiffSubsetFont := append(append([]pdf.TextChar(nil), cleanChars...),
+			pdf.TextChar{X0: 100, X1: 240, Top: 300, Bottom: 315, Text: "LeftColumnNormalText", FontName: "ABCDEF+NormalFont", PageNumber: 0},
+			pdf.TextChar{X0: 246, X1: 290, Top: 300, Bottom: 315, Text: "!!!!!!", FontName: "GHIJKL+BrokenFont", PageNumber: 0},
+		)
+		// Same visual line, identical subset font name across a wide multi-column gap (dx > 2 * charHeight).
+		sameLineTwoColumnGap := append(append([]pdf.TextChar(nil), cleanChars...),
+			pdf.TextChar{X0: 100, X1: 240, Top: 300, Bottom: 315, Text: "LeftColumnNormalText", FontName: "ABCDEF+SharedFont", PageNumber: 0},
+			pdf.TextChar{X0: 340, X1: 390, Top: 300, Bottom: 315, Text: "!!!!!!", FontName: "ABCDEF+SharedFont", PageNumber: 0},
+		)
 
 		for _, tc := range []struct {
 			name     string
@@ -219,6 +229,14 @@ func TestProcessPage_SkipElectronicOCRDetectToggle(t *testing.T) {
 			{
 				name:  "dense electronic text + subset-font garbled punctuation span",
 				chars: localSubsetGarbled,
+			},
+			{
+				name:  "same line mixed subset fonts: normal text does not dilute garbled run",
+				chars: sameLineDiffSubsetFont,
+			},
+			{
+				name:  "same line two-column gap: left column does not dilute right column garbled run",
+				chars: sameLineTwoColumnGap,
 			},
 			{
 				name:   "raster image inspection error fails safe to OCRDetect",

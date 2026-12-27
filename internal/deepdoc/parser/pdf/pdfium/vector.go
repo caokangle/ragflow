@@ -11,6 +11,7 @@ typedef struct FPDF_PAGE__        { int unused; } *FPDF_PAGE;
 typedef struct FPDF_TEXTPAGE__    { int unused; } *FPDF_TEXTPAGE;
 typedef struct FPDF_PAGEOBJECT__  { int unused; } *FPDF_PAGEOBJECT;
 typedef struct FPDF_PATHSEGMENT__ { int unused; } *FPDF_PATHSEGMENT;
+typedef struct FPDF_ANNOTATION__  { int unused; } *FPDF_ANNOTATION;
 
 typedef struct FS_MATRIX_ {
     float a;
@@ -38,6 +39,8 @@ enum {
     VECTOR_SEGMENT_MOVETO   = 2,
 
     VECTOR_FILLMODE_NONE = 0,
+
+    VECTOR_ANNOT_LINK = 2,
 };
 
 extern FPDF_PAGE     FPDF_LoadPage(FPDF_DOCUMENT document, int page_index);
@@ -76,6 +79,11 @@ extern int              FPDFPathSegment_GetClose(FPDF_PATHSEGMENT segment);
 
 extern int              FPDFFormObj_CountObjects(FPDF_PAGEOBJECT form_object);
 extern FPDF_PAGEOBJECT  FPDFFormObj_GetObject(FPDF_PAGEOBJECT form_object, unsigned long index);
+
+extern int              FPDFPage_GetAnnotCount(FPDF_PAGE page);
+extern FPDF_ANNOTATION  FPDFPage_GetAnnot(FPDF_PAGE page, int index);
+extern void             FPDFPage_CloseAnnot(FPDF_ANNOTATION annot);
+extern int              FPDFAnnot_GetSubtype(FPDF_ANNOTATION annot);
 */
 import "C"
 
@@ -603,11 +611,13 @@ func extractPathObject(obj C.FPDF_PAGEOBJECT, parent pdfAffine, xf displayTransf
 }
 
 // PageHasRasterImage reports whether a 0-based page contains any raster image
-// object (FPDF_PAGEOBJ_IMAGE), including images nested inside Form XObjects.
+// object (FPDF_PAGEOBJ_IMAGE, including images nested inside Form XObjects) or
+// any non-link PDF annotation (such as STAMP, FREETEXT, WIDGET, or INK rendered
+// under FPDF_ANNOT). Pure hyperlink annotations (FPDF_ANNOT_LINK) are allowed.
 // Any inspection anomaly (closed document, page load failure, negative object
-// count, null object handle, unknown object type, or Form recursion hitting
-// the depth limit) conservatively returns true so callers never falsely skip
-// OCRDetect on uncertain pages.
+// or annotation count, null handle, unknown object/annotation type, or Form
+// recursion hitting the depth limit) conservatively returns true so callers
+// never falsely skip OCRDetect on uncertain pages.
 func (d *Document) PageHasRasterImage(pageNum int) (hasImage bool, err error) {
 	if d == nil {
 		return true, errors.New("pdfium: nil document")
@@ -632,8 +642,8 @@ func (d *Document) PageHasRasterImage(pageNum int) (hasImage bool, err error) {
 }
 
 // PageHasRasterImage inspects whether a 0-based page contains any raster image
-// object from raw PDF bytes. Prefer (*Document).PageHasRasterImage when a
-// Document is already open.
+// object or non-link PDF annotation from raw PDF bytes. Prefer
+// (*Document).PageHasRasterImage when a Document is already open.
 func PageHasRasterImage(pdfData []byte, pageNum int) (bool, error) {
 	doc, err := OpenDocument(pdfData)
 	if err != nil {
@@ -643,7 +653,29 @@ func PageHasRasterImage(pdfData []byte, pageNum int) (bool, error) {
 	return doc.PageHasRasterImage(pageNum)
 }
 
+func pageHasNonLinkAnnotationLocked(page C.FPDF_PAGE) bool {
+	annotCount := int(C.FPDFPage_GetAnnotCount(page))
+	if annotCount < 0 {
+		return true
+	}
+	for i := 0; i < annotCount; i++ {
+		annot := C.FPDFPage_GetAnnot(page, C.int(i))
+		if annot == nil {
+			return true
+		}
+		subtype := int(C.FPDFAnnot_GetSubtype(annot))
+		C.FPDFPage_CloseAnnot(annot)
+		if subtype != C.VECTOR_ANNOT_LINK {
+			return true
+		}
+	}
+	return false
+}
+
 func pageHasRasterImageLocked(page C.FPDF_PAGE) bool {
+	if pageHasNonLinkAnnotationLocked(page) {
+		return true
+	}
 	count := int(C.FPDFPage_CountObjects(page))
 	if count < 0 {
 		return true

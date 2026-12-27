@@ -30,14 +30,16 @@ import (
 )
 
 type concurrentRecordingEmbedder struct {
-	batchSize     int
-	delay         time.Duration
-	failOnText    string
-	cancelOnFirst context.CancelFunc
-	mu            sync.Mutex
-	calls         [][]string
-	inFlight      atomic.Int32
-	maxInFlight   atomic.Int32
+	batchSize        int
+	delay            time.Duration
+	failOnText       string
+	cancelOnFirst    context.CancelFunc
+	cancelAfterCalls int32
+	callCount        atomic.Int32
+	mu               sync.Mutex
+	calls            [][]string
+	inFlight         atomic.Int32
+	maxInFlight      atomic.Int32
 }
 
 func (e *concurrentRecordingEmbedder) MaxTokens() int { return 8192 }
@@ -49,6 +51,7 @@ func (e *concurrentRecordingEmbedder) BatchSize() int {
 }
 
 func (e *concurrentRecordingEmbedder) Encode(ctx context.Context, texts []string) ([]EmbeddingResult, error) {
+	callNum := e.callCount.Add(1)
 	cur := e.inFlight.Add(1)
 	for {
 		prev := e.maxInFlight.Load()
@@ -59,7 +62,13 @@ func (e *concurrentRecordingEmbedder) Encode(ctx context.Context, texts []string
 	defer e.inFlight.Add(-1)
 
 	if e.cancelOnFirst != nil {
-		e.cancelOnFirst()
+		threshold := e.cancelAfterCalls
+		if threshold <= 0 {
+			threshold = 1
+		}
+		if callNum >= threshold {
+			e.cancelOnFirst()
+		}
 	}
 
 	if e.delay > 0 {
@@ -272,10 +281,13 @@ func TestTokenizer_ParentContextCancelDoesNotPanicOnPartialBatches(t *testing.T)
 		}
 	})
 
-	t.Run("mid-flight canceled", func(t *testing.T) {
+	t.Run("mid-flight canceled during concurrent content batches", func(t *testing.T) {
+		t.Setenv("TOKENIZER_EMBEDDING_CONCURRENCY", "4")
 		emb := &concurrentRecordingEmbedder{
-			batchSize:     2,
-			cancelOnFirst: cancel,
+			batchSize:        2,
+			delay:            15 * time.Millisecond,
+			cancelOnFirst:    cancel,
+			cancelAfterCalls: 3, // call 1 = title succeeds, call 2 = content batch 1 succeeds, call 3 = content batch cancels ctx
 		}
 		c, err := NewTokenizerComponentWithResolver(map[string]any{
 			"search_method": []any{"embedding"},
@@ -285,13 +297,16 @@ func TestTokenizer_ParentContextCancelDoesNotPanicOnPartialBatches(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		chunks := make([]map[string]any, 16)
+		chunks := make([]map[string]any, 20)
 		for i := range chunks {
 			chunks[i] = map[string]any{"id": fmt.Sprintf("c-%d", i), "text": fmt.Sprintf("body-%d", i)}
 		}
 		_, err = c.Invoke(ctx, nil, map[string]any{"name": "doc.pdf", "kb_id": "kb-1", "chunks": chunks})
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if got := emb.callCount.Load(); got < 3 {
+			t.Fatalf("callCount = %d, want >= 3 (title + concurrent content batches)", got)
 		}
 	})
 }
