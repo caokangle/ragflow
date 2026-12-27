@@ -19,6 +19,7 @@ import (
 )
 
 func TestGeneralPDFChildren(t *testing.T) {
+	t.Setenv("RAGFLOW_PDF_CROP_TEXT_CHUNKS", "true")
 	// Red, green and blue markers occupy the alpha, beta and gamma regions.
 	data := newGeneralPDFChildPreviewFixture(t)
 	for _, tc := range []struct {
@@ -182,5 +183,79 @@ func TestGeneralPDFChildren(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestGeneralPDFChildren_DefaultSkipsTextCropAndPreservesParentChild(t *testing.T) {
+	t.Setenv("RAGFLOW_PDF_CROP_TEXT_CHUNKS", "")
+	ctx := withIngestionGlobals(t, "preview-default-test", "doc-default-1")
+	store := storage.NewMemoryStorage()
+	if err := store.Put(ctx, "preview-default-test", "source.pdf", newGeneralPDFChildPreviewFixture(t)); err != nil {
+		t.Fatal(err)
+	}
+	var uploadCalls atomic.Int32
+	previousStorage, previousUploader := component.SetStorageFactoryOverride, ChunkImageUploader
+	component.SetStorageFactoryOverride = func() storage.Storage { return store }
+	ChunkImageUploader = func(context.Context, string, string, []byte) (string, error) {
+		uploadCalls.Add(1)
+		return "", errors.New("unexpected upload for text chunk under default RAGFLOW_PDF_CROP_TEXT_CHUNKS=false")
+	}
+	t.Cleanup(func() {
+		component.SetStorageFactoryOverride = previousStorage
+		ChunkImageUploader = previousUploader
+	})
+
+	inner, err := NewGeneralChunker(map[string]any{
+		"chunk_token_size":    512,
+		"delimiters":          []string{"#"},
+		"children_delimiters": []string{"#"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := (&imageUploadDecorator{inner: inner}).Invoke(ctx, nil, map[string]any{
+		"name": "source.pdf", "file_type": "pdf", "output_format": "json",
+		"bucket": "preview-default-test", "path": "source.pdf",
+		"json": []map[string]any{{
+			"text": "alpha#beta#gamma", "doc_type_kwd": "text",
+			"positions": [][]float64{{1, 90, 400, 200, 500}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := uploadCalls.Load(); got != 0 {
+		t.Fatalf("ChunkImageUploader calls = %d, want 0 under default RAGFLOW_PDF_CROP_TEXT_CHUNKS=false", got)
+	}
+	chunks := outputChunks(t, out)
+	want := []string{"alpha#", "beta#", "gamma"}
+	if len(chunks) != len(want) {
+		t.Fatalf("got %d chunks, want %d: %#v", len(chunks), len(want), chunks)
+	}
+	for i, chunk := range chunks {
+		if text, _ := chunk["text"].(string); text != want[i] {
+			t.Fatalf("chunk %d text = %q, want %q", i, text, want[i])
+		}
+		if toString(chunk["img_id"]) != "" || toString(chunk["image"]) != "" {
+			t.Errorf("chunk %d unexpectedly cropped under default text-crop=false: img_id=%v image=%v", i, chunk["img_id"], chunk["image"])
+		}
+	}
+	if objects := store.(*storage.MemoryStorage).Inspect(); len(objects) != 1 {
+		t.Errorf("stored %d objects, want only source PDF (1)", len(objects))
+	}
+	if _, err := indexdoc.ProcessChunksForPipeline(chunks, "doc-default-1", "source.pdf", time.Unix(0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	parents := indexdoc.MaterializeParentChunks("preview-default-test", chunks)
+	if len(parents) != 1 {
+		t.Fatalf("parent rows = %d, want 1", len(parents))
+	}
+	if parents[0]["content_with_weight"] != "alpha#beta#gamma" || parents[0]["available_int"] != 0 {
+		t.Errorf("parent must retain full hidden text: %#v", parents[0])
+	}
+	for i, chunk := range chunks {
+		if chunk["mom_id"] != parents[0]["id"] {
+			t.Errorf("child %d mom_id = %v, want %v", i, chunk["mom_id"], parents[0]["id"])
+		}
 	}
 }

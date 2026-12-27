@@ -188,6 +188,9 @@ func TestPipelineExecutor_Run_RealPDF_ProducesIndexedChunks(t *testing.T) {
 		t.Skipf("read pdf fixture %s: %v", pdfPath, err)
 		return
 	}
+	// This test explicitly asserts that text chunks from 01_english_simple.pdf
+	// have cropped preview images uploaded to storage (img_id non-empty).
+	t.Setenv("RAGFLOW_PDF_CROP_TEXT_CHUNKS", "true")
 
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	tenantID := taskLimit32("it_tenant_" + suffix)

@@ -26,6 +26,7 @@ import (
 // Hong Lou Meng book fixture, using its Chinese chapter-heading pattern.
 // PDF_CROP_INPUT and PDF_CROP_OUTPUT are required; MODEL_DIR selects DeepDoc models.
 func TestHongLouMengCropPreview(t *testing.T) {
+	t.Setenv("RAGFLOW_PDF_CROP_TEXT_CHUNKS", "true")
 	input, output := os.Getenv("PDF_CROP_INPUT"), os.Getenv("PDF_CROP_OUTPUT")
 	if input == "" || output == "" {
 		t.Skip("PDF_CROP_INPUT and PDF_CROP_OUTPUT required")
