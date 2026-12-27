@@ -80,11 +80,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"go.uber.org/zap"
 	"gorm.io/gorm"
 
 	"ragflow/internal/agent/runtime"
-	"ragflow/internal/common"
 	deepdoctype "ragflow/internal/deepdoc/parser/type"
 	"ragflow/internal/ingestion/component/globals"
 	"ragflow/internal/ingestion/component/schema"
@@ -203,18 +201,7 @@ func (c *TokenChunkerComponent) invoke(ctx context.Context, db *gorm.DB, inputs 
 	// #16812 fix without relying on a format discriminator.
 	items := schema.PickChunks(upstream.Chunks, upstream.JSONResult)
 
-	// Re-acquire the source PDF (if the Parser forwarded storage
-	// refs) so image/table sections are cropped on demand rather
-	// than carried through the wire. Best-effort: a nil engine
-	// simply skips cropping.
-	engine, engErr := newPDFEngineFromUpstream(ctx, db, upstream)
-	if engErr != nil {
-		common.Warn("TokenChunker: could not open PDF for on-demand cropping", zap.Error(engErr))
-	}
-	if engine != nil {
-		defer engine.Close()
-	}
-	return c.invokeJSONPayload(ctx, items, delimPattern, childrenPattern, engine, upstream.FileType), nil
+	return c.invokeJSONPayload(ctx, db, upstream, items, delimPattern, childrenPattern), nil
 }
 
 func decodeChunkerFromUpstream(inputs map[string]any) (schema.ChunkerFromUpstream, error) {
@@ -553,7 +540,8 @@ func (c *TokenChunkerComponent) mergeByTokenSize(text string, delimPattern, chil
 
 // invokeJSONPayload handles structured upstream input. Items fan
 // across 4 goroutines; merge is by input index.
-func (c *TokenChunkerComponent) invokeJSONPayload(ctx context.Context, items []schema.ChunkDoc, delimPattern, childrenPattern *regexp.Regexp, engine deepdoctype.PDFEngine, fileType string) map[string]any {
+func (c *TokenChunkerComponent) invokeJSONPayload(ctx context.Context, db *gorm.DB, upstream schema.ChunkerFromUpstream, items []schema.ChunkDoc, delimPattern, childrenPattern *regexp.Regexp) map[string]any {
+	fileType := upstream.FileType
 	if len(items) == 0 {
 		return emptyOutputs()
 	}
@@ -654,8 +642,9 @@ func (c *TokenChunkerComponent) invokeJSONPayload(ctx context.Context, items []s
 		flat = attachMediaContext(flat, c.param.TableContextSize, c.param.ImageContextSize)
 	}
 
-	// Crop image/table chunks on demand when a PDF engine is available.
-	flat = cropImageChunks(ctx, engine, flat)
+	// Crop image/table chunks on demand only when at least one chunk needs it,
+	// avoiding the PDF fetch and engine open for text-only documents.
+	flat = cropImageChunksFromUpstream(ctx, db, upstream, flat, "TokenChunker")
 
 	// Fuse the keep-filter and the media-context materialisation into a single
 	// pass. The previous code built `out` (a full []ChunkDoc copy of the kept

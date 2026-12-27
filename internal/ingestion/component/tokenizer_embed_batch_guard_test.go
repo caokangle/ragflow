@@ -58,11 +58,15 @@ func TestEmbedChunksNeverSendsEmptyInput(t *testing.T) {
 	if _, _, err := tc.embedChunks(context.Background(), "tenant", "kb", "doc.md", chunks, newMemCacheStore()); err != nil {
 		t.Fatalf("embedChunks: %v", err)
 	}
-	// The chunk has text, so a content call must have happened (the title call
-	// comes first). Without this the loop below would pass vacuously if some
-	// future change skipped the chunk entirely.
-	if len(stub.callInputs) < 2 {
-		t.Fatalf("expected a title call and a content call, got %v", stub.callInputs)
+	// The chunk has text, so both the title and content must have been sent
+	// (merged into the first batch). Without this the loop below would pass
+	// vacuously if some future change skipped the chunk entirely.
+	totalInputs := 0
+	for _, in := range stub.callInputs {
+		totalInputs += len(in)
+	}
+	if totalInputs < 2 {
+		t.Fatalf("expected title and content inputs (>= 2 total), got %v", stub.callInputs)
 	}
 	for callIdx, in := range stub.callInputs {
 		for _, s := range in {

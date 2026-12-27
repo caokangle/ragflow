@@ -9,6 +9,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"unicode"
 
 	"go.uber.org/zap"
 
@@ -295,19 +296,68 @@ func (p *Parser) processPageWithRenderer(ctx context.Context, engine pdf.PDFEngi
 	}
 }
 
+// minElectronicOCRSkipChars is the minimum number of usable non-whitespace
+// embedded runes required before a page can safely bypass full-page OCRDetect.
+// Scanned pages frequently carry a tiny embedded header, footer, or page number
+// (e.g. "Page 1", "第 3 页"); keeping OCRDetect active below this threshold
+// ensures scanned body content is never dropped.
+const minElectronicOCRSkipChars = 16
+
 // skipElectronicOCRDetect reports whether electronic text pages with clean
 // embedded characters should bypass full-page OCRDetect and construct text
-// boxes directly via layout.CharsToBoxes. Defaults to false; enabled when
-// RAGFLOW_DEEPDOC_SKIP_ELECTRONIC_OCR_DETECT is "1", "true", or "yes"
-// (case-insensitive). DLA, TSR, figure/equation VLM, and OCR for scanned or
-// garbled pages remain active.
+// boxes directly via layout.CharsToBoxes. Defaults to true; disabled when
+// RAGFLOW_DEEPDOC_SKIP_ELECTRONIC_OCR_DETECT is "0", "false", or "no"
+// (case-insensitive). DLA, TSR, figure/equation VLM, and OCR for scanned,
+// sparse-header, or garbled pages remain active.
 func skipElectronicOCRDetect() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("RAGFLOW_DEEPDOC_SKIP_ELECTRONIC_OCR_DETECT"))) {
-	case "1", "true", "yes":
-		return true
+	case "0", "false", "no":
+		return false
 	default:
+		return true
+	}
+}
+
+// canSkipElectronicOCRDetect verifies that chars form a genuine, non-garbled
+// electronic text layer dense enough to bypass full-page OCRDetect.
+func canSkipElectronicOCRDetect(chars []pdf.TextChar) bool {
+	if len(chars) == 0 {
 		return false
 	}
+	var (
+		usableNonSpace int
+		totalNonSpace  int
+		textBuilder    strings.Builder
+	)
+	for _, c := range chars {
+		textBuilder.WriteString(c.Text)
+		nonSpaceInChar := 0
+		for _, r := range c.Text {
+			if !unicode.IsSpace(r) {
+				nonSpaceInChar++
+			}
+		}
+		if nonSpaceInChar == 0 {
+			continue
+		}
+		totalNonSpace += nonSpaceInChar
+		if usableNativeChar(c) {
+			usableNonSpace += nonSpaceInChar
+		}
+	}
+	if usableNonSpace < minElectronicOCRSkipChars {
+		return false
+	}
+	// Guard against garbled or unmapped-placeholder layers even below
+	// util.IsGarbledPage's 20-char floor.
+	fullText := textBuilder.String()
+	if util.IsGarbledText(fullText, 0.3) || util.PdfOxideUnmappedGarbled(fullText) {
+		return false
+	}
+	if totalNonSpace > 0 && float64(usableNonSpace)/float64(totalNonSpace) < 0.7 {
+		return false
+	}
+	return true
 }
 
 // processPageBoxes picks the OCR strategy for a single page based on
@@ -355,8 +405,12 @@ func (p *Parser) processPageBoxes(ctx context.Context, pageImg image.Image, char
 	if renderErr == nil && pageImg != nil {
 		hasCleanChars := len(chars) > 0 && !isScanNoise && !util.IsGarbledPage(chars)
 		if hasCleanChars {
-			if skipElectronicOCRDetect() {
+			if skipElectronicOCRDetect() && canSkipElectronicOCRDetect(chars) {
 				ocrBoxes = lyt.CharsToBoxes(chars, pg, p.Config.SortByTop)
+				if len(ocrBoxes) == 0 {
+					ocrBoxes = p.ocrMergeChars(ctx, pageImg, chars, docAnalyzer, pg, zoom)
+					ocrUsed = ocrBoxes != nil
+				}
 			} else {
 				ocrBoxes = p.ocrMergeChars(ctx, pageImg, chars, docAnalyzer, pg, zoom)
 				ocrUsed = ocrBoxes != nil

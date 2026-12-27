@@ -29,7 +29,6 @@ package chunker
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"image"
 	"sync"
 	"sync/atomic"
@@ -44,7 +43,6 @@ import (
 	"ragflow/internal/ingestion/component"
 	"ragflow/internal/ingestion/component/progress"
 	"ragflow/internal/ingestion/component/schema"
-	"ragflow/internal/parser/parser"
 	"ragflow/internal/utility"
 
 	"gorm.io/gorm"
@@ -136,8 +134,22 @@ func cropConcurrency() int {
 // pool. The pdfium CGO render is serialized by pdfsync.Mu inside the engine, so
 // concurrent renders are safe — only the Go-side encode runs in parallel.
 func cropImageChunks(ctx context.Context, engine deepdoctype.PDFEngine, chunks []schema.ChunkDoc) []schema.ChunkDoc {
-	if engine == nil {
+	if engine == nil || !hasCropCandidates(chunks) {
 		return chunks
+	}
+
+	out := make([]schema.ChunkDoc, len(chunks))
+	var candidateIndices []int
+	for i := range chunks {
+		ck := chunks[i]
+		out[i] = ck
+		if !chunkNeedsCropWork(ck) {
+			continue
+		}
+		candidateIndices = append(candidateIndices, i)
+	}
+	if len(candidateIndices) == 0 {
+		return out
 	}
 
 	// cache bounds peak memory (reference counting + LRU, see lruPageCache)
@@ -155,40 +167,6 @@ func cropImageChunks(ctx context.Context, engine deepdoctype.PDFEngine, chunks [
 			return nil, false
 		}
 		return img, true
-	}
-
-	out := make([]schema.ChunkDoc, len(chunks))
-	var candidateIndices []int
-	for i := range chunks {
-		ck := chunks[i]
-		out[i] = ck
-		if !needsCrop(ck) || ck.Image != "" {
-			continue
-		}
-		// A media chunk whose finalized text is empty - no caption, no vision
-		// description, no media context - is not retrievable: its embedding
-		// would be the empty-string vector, so retrieval can never surface it,
-		// and every captionless image/table in a document would otherwise
-		// collapse onto the same canonical id (ChunkID(docID, "")), each
-		// overwrite the other's MinIO object. Skip the crop and upload
-		// entirely; the finalizer then drops the chunk, so no object is
-		// orphaned and no pdfium render / PNG encode / upload is wasted. This
-		// mirrors token_chunker drop of empty-text media chunks
-		// Text chunks are excluded: a text body always carries content, and the
-		// Chunker-1.3 preview restore must still run for positioned text
-		// regions. Region-based chunk ids still apply when context or captions
-		// make the crop path run.
-		if isMediaChunk(ck) && canonicalChunkText(ck) == "" {
-			continue
-		}
-		raw := cropPositionMatrix(ck)
-		if len(raw) == 0 {
-			continue
-		}
-		candidateIndices = append(candidateIndices, i)
-	}
-	if len(candidateIndices) == 0 {
-		return out
 	}
 
 	total := int64(len(candidateIndices))
@@ -328,50 +306,18 @@ func cropChunkPreview(cache *lruPageCache, render func(int) (image.Image, bool),
 }
 
 // needsCrop reports whether a chunk should be cropped to a page-region
-// preview from its PDF positions. Image/table chunks get their media region
-// cropped; text chunks with positions get a rendered preview of the text
-// region ( restore_pdf_text_previews). A pre-existing Image is never
-// re-cropped — cropImageChunks honors that separately.
-//
-// The content type on doc_type_kwd alone decides the crop kind. Headings are
-// text chunks and get the same text preview as any other body text, matching
-// the historical behavior.
+// preview from its PDF positions. Image and table chunks get their media region
+// cropped; text chunks crop only when RAGFLOW_PDF_CROP_TEXT_CHUNKS is enabled.
+// A pre-existing Image is never re-cropped — cropImageChunks honors that
+// separately.
 func needsCrop(ck schema.ChunkDoc) bool {
-	switch cropChunkType(ck) {
-	case "image", "table", "text":
-		return hasCropRegion(ck)
-	default:
-		return false
-	}
-}
-
-// cropPositionMatrix selects _pdf_positions when it contains a positive-area
-// box, otherwise positions. Inspect every row so a page-only first row does
-// not hide a crop region in a later row. Return nil if neither has a region.
-func cropPositionMatrix(ck schema.ChunkDoc) json.RawMessage {
-	for _, raw := range []json.RawMessage{ck.PDFPositions, ck.Positions} {
-		for _, row := range parser.PDFPositionRowsFromJSON(raw) {
-			if row[2] > row[1] && row[4] > row[3] {
-				return raw
-			}
-		}
-	}
-	return nil
+	return shouldCropChunk(ck)
 }
 
 // hasCropRegion reports whether the chunk carries a position with a
-// positive-area box. A page-only position (page number, no geometry) carries
-// page identity for the indexer but no region, so it must not trigger a crop.
+// positive-area box.
 func hasCropRegion(ck schema.ChunkDoc) bool {
-	return len(cropPositionMatrix(ck)) > 0
-}
-
-// cropChunkType returns the content type that selects the crop. Callers must
-// pass normalized chunks: General/Token clear structural layout before
-// cropping, so passing raw parser items would lose their block-kind
-// distinction here.
-func cropChunkType(ck schema.ChunkDoc) string {
-	return itemDocType(ck)
+	return hasCropPositionRegion(ck)
 }
 
 // limitCropPositions keeps only valid positive-area crop boxes and caps the

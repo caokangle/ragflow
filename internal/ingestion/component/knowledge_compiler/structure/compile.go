@@ -251,6 +251,191 @@ func parsePayload(content string) map[string]any {
 	return m
 }
 
+type extractedBatch struct {
+	nodes, edges []map[string]any
+	batchIDs     []string
+}
+
+type preMergedSpec struct {
+	kind           string // "entity" | "relation"
+	firstID        string
+	payload        map[string]any
+	sourceChunkIDs []string
+	mentionCount   int
+}
+
+// preMergeExtractedBatches deterministically folds same-name entities (keyed
+// on (template, normalized_name), matching GroupedDeduper/sameEntityName) and
+// exact-signature relations across all extracted batches in batch order BEFORE
+// embedding. This eliminates redundant embedding of duplicate raw rows and
+// avoids O(N) serial batch=1 re-embedding inside deduper.Add while preserving
+// survivor IDs, alias records, source_chunk_ids provenance, and first-seen
+// ordering.
+func preMergeExtractedBatches(cfg CompileConfig, batches []extractedBatch) ([]preMergedSpec, map[string]string, int) {
+	srcField, tgtField := RelationMemberFields(cfg.ParserConfig)
+	var specs []preMergedSpec
+	entityIdxByName := make(map[string]int)
+	relationIdxBySig := make(map[string]int)
+	aliases := make(map[string]string)
+	duplicatesDropped := 0
+
+	stableID := func(payload map[string]any) string {
+		idParts := []string{payloadJSON(payload), cfg.DocID}
+		if cfg.TemplateID != "" {
+			idParts = append(idParts, cfg.TemplateID)
+		}
+		return common.StableRowID(idParts...)
+	}
+
+	for _, batch := range batches {
+		if len(batch.batchIDs) == 0 {
+			continue
+		}
+		for _, p := range batch.nodes {
+			chunkIDs := payloadChunkIDs(p, batch.batchIDs)
+			rawName := entityName(p)
+			normName := normalizedEntityName(rawName)
+			entityKey := cfg.TemplateID + "\x00" + normName
+			if normName != "" {
+				if idx, exists := entityIdxByName[entityKey]; exists {
+					oldName := entityName(specs[idx].payload)
+					merged := mergeEntityPayloadsByName(specs[idx].payload, p)
+					canonical := entityName(merged)
+					if canonical == "" {
+						canonical = oldName
+					}
+					for _, alias := range []string{oldName, rawName} {
+						if alias != "" && alias != canonical {
+							aliases[alias] = canonical
+						}
+					}
+					specs[idx].payload = merged
+					specs[idx].sourceChunkIDs = unionOrdered(specs[idx].sourceChunkIDs, chunkIDs)
+					duplicatesDropped++
+					continue
+				}
+			}
+			spec := preMergedSpec{
+				kind:           "entity",
+				firstID:        stableID(p),
+				payload:        clonePayloadMap(p),
+				sourceChunkIDs: chunkIDs,
+				mentionCount:   mentionCountOf(p),
+			}
+			specs = append(specs, spec)
+			if normName != "" {
+				entityIdxByName[entityKey] = len(specs) - 1
+			}
+		}
+		for _, p := range batch.edges {
+			if isSelfLoopRelation(p, srcField, tgtField) {
+				continue
+			}
+			chunkIDs := payloadChunkIDs(p, batch.batchIDs)
+			from := relationEndpoint(p, srcField, sourceEndpointAliases...)
+			to := relationEndpoint(p, tgtField, targetEndpointAliases...)
+			relType := relationType(p)
+			desc := strings.TrimSpace(stringOf(p["description"]))
+			normFrom := normalizedEntityName(from)
+			normTo := normalizedEntityName(to)
+			if normFrom != "" && normTo != "" {
+				sig := cfg.TemplateID + "\x00" + normFrom + "\x00" + normTo + "\x00" + normalizedEntityName(relType) + "\x00" + normalizedEntityName(desc)
+				if idx, exists := relationIdxBySig[sig]; exists {
+					for key, value := range p {
+						if _, ok := specs[idx].payload[key]; !ok || strings.TrimSpace(stringOf(specs[idx].payload[key])) == "" {
+							specs[idx].payload[key] = value
+						}
+					}
+					specs[idx].sourceChunkIDs = unionOrdered(specs[idx].sourceChunkIDs, chunkIDs)
+					duplicatesDropped++
+					continue
+				}
+				spec := preMergedSpec{
+					kind:           "relation",
+					firstID:        stableID(p),
+					payload:        clonePayloadMap(p),
+					sourceChunkIDs: chunkIDs,
+					mentionCount:   mentionCountOf(p),
+				}
+				specs = append(specs, spec)
+				relationIdxBySig[sig] = len(specs) - 1
+				continue
+			}
+			specs = append(specs, preMergedSpec{
+				kind:           "relation",
+				firstID:        stableID(p),
+				payload:        clonePayloadMap(p),
+				sourceChunkIDs: chunkIDs,
+				mentionCount:   mentionCountOf(p),
+			})
+		}
+	}
+	return specs, aliases, duplicatesDropped
+}
+
+// buildPreMergedRows embeds all pre-merged entity/relation specs in one batched
+// Encode call (which fans out concurrently on the compiler embed pool) and
+// materializes Product rows preserving the first occurrence's stable row ID.
+func buildPreMergedRows(ctx context.Context, deps common.Deps, cfg CompileConfig, specs []preMergedSpec) ([]common.Product, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	srcField, tgtField := RelationMemberFields(cfg.ParserConfig)
+
+	texts := make([]string, len(specs))
+	for i, s := range specs {
+		texts[i] = payloadDescription(s.payload)
+	}
+	vectors, err := deps.Embed.Encode(ctx, texts)
+	if err != nil {
+		return nil, err
+	}
+	if len(vectors) != len(specs) {
+		return nil, fmt.Errorf("knowledge_compiler: embedding count mismatch (%d vs %d)", len(vectors), len(specs))
+	}
+
+	rows := make([]common.Product, 0, len(specs))
+	for i, s := range specs {
+		content := payloadJSON(s.payload)
+		meta := map[string]any{
+			"kind":             s.kind,
+			"source_chunk_ids": s.sourceChunkIDs,
+			"mention_count":    s.mentionCount,
+		}
+		if s.kind == "entity" {
+			if name := entityName(s.payload); name != "" {
+				meta["name"] = name
+			}
+			if typ := strings.TrimSpace(stringOf(s.payload["type"])); typ != "" {
+				meta["entity_type"] = typ
+			}
+			if desc := strings.TrimSpace(stringOf(s.payload["description"])); desc != "" {
+				meta["description"] = desc
+			}
+		} else {
+			if from := relationEndpoint(s.payload, srcField, sourceEndpointAliases...); from != "" {
+				meta["from"] = from
+			}
+			if to := relationEndpoint(s.payload, tgtField, targetEndpointAliases...); to != "" {
+				meta["to"] = to
+			}
+			if typ := relationType(s.payload); typ != "" {
+				meta["relation_type"] = typ
+			}
+		}
+		rows = append(rows, common.Product{
+			ID:       s.firstID,
+			DocID:    cfg.DocID,
+			TenantID: cfg.TenantID,
+			Variant:  cfg.Variant,
+			Content:  content,
+			Vector:   vectors[i],
+			Meta:     meta,
+		})
+	}
+	return rows, nil
+}
+
 // buildRows converts extracted node/edge payloads into entity/relation
 // products, mirroring _struct_process_batch: embedding input is
 // payloadDescription(payload); content is the payload JSON (

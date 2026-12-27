@@ -525,7 +525,7 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 	if err != nil {
 		return err
 	}
-	rows := make([]map[string]interface{}, 0, len(buckets))
+	dataRows := make([]map[string]interface{}, 0, len(buckets))
 	for _, b := range buckets {
 		if !structureBucketWritable(b) {
 			continue
@@ -608,7 +608,7 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 		if len(b.Vector) > 0 {
 			row[common.VectorColumnName(len(b.Vector))] = f32ToF64Slice(b.Vector)
 		}
-		rows = append(rows, row)
+		dataRows = append(dataRows, row)
 	}
 	// Write one kg_build_meta build-marker row per raw compile kind (the bucket
 	// model is keyed by raw kind; template-id granularity is a follow-up when the
@@ -619,6 +619,7 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 	// a write/delete-side marker — GET discovery does NOT read it (it scans
 	// type_kwd=["entity"] rows instead, per §6).
 	seenKwd := map[string]bool{}
+	metaRows := make([]map[string]interface{}, 0, 2)
 	for _, b := range buckets {
 		ckwd := b.CompileKwd
 		if ckwd == "" {
@@ -628,7 +629,7 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 			continue
 		}
 		seenKwd[ckwd] = true
-		rows = append(rows, map[string]interface{}{
+		metaRows = append(metaRows, map[string]interface{}{
 			"id":                   "dataset_build_meta_" + hashStr(tenant+"\x00"+kb+"\x00"+ckwd),
 			"doc_id":               kb,
 			"kb_id":                kb,
@@ -640,23 +641,16 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 			"create_timestamp_flt": float64(now.Unix()),
 		})
 	}
-	if len(rows) == 0 {
+	if len(dataRows) == 0 && len(metaRows) == 0 {
 		return nil
 	}
-	// Insert in bounded batches, matching writeMergedBatchSize.
-	jobs := make([]CompilerJob, 0, (len(rows)+writeMergedBatchSize-1)/writeMergedBatchSize)
-	for start := 0; start < len(rows); start += writeMergedBatchSize {
-		end := start + writeMergedBatchSize
-		if end > len(rows) {
-			end = len(rows)
-		}
-		batch := rows[start:end]
-		jobs = append(jobs, func() error {
-			_, err := eng.InsertChunks(ctx, batch, baseName, kb, "")
-			return err
-		})
-	}
-	if err := runCompilerWriteJobs(ctx, jobs); err != nil {
+	// Two-phase ordered write:
+	//  1. Write all entity/relation batches concurrently with InsertChunksNoRefresh
+	//     (falling back to InsertChunks on engines without the no-refresh method).
+	//  2. Only after every data batch succeeds, write the trailing kg_build_meta
+	//     batch with InsertChunks (refresh="wait_for"), making all entity/relation
+	//     rows and the build marker visible atomically with a single refresh.
+	if err := writeStructureBatchesTwoPhase(ctx, eng, baseName, kb, dataRows, metaRows); err != nil {
 		return err
 	}
 	if len(staleIDs) > 0 {
@@ -668,7 +662,86 @@ func (w engineWriter) WriteMergedStructure(ctx context.Context, tenant, kb strin
 		// one.
 		w.recordArtifactRemovals(ctx, kb, staleIDs)
 	}
-	w.recordArtifactVersions(ctx, kb, rows)
+	allRows := make([]map[string]interface{}, 0, len(dataRows)+len(metaRows))
+	allRows = append(allRows, dataRows...)
+	allRows = append(allRows, metaRows...)
+	w.recordArtifactVersions(ctx, kb, allRows)
+	return nil
+}
+
+type noRefreshChunkInserter interface {
+	InsertChunksNoRefresh(ctx context.Context, chunks []map[string]interface{}, baseName string, datasetID string, language string) ([]string, error)
+}
+
+func insertChunksNoRefresh(ctx context.Context, eng engine.DocEngine, chunks []map[string]interface{}, baseName, datasetID, language string) ([]string, error) {
+	if bulk, ok := eng.(noRefreshChunkInserter); ok {
+		return bulk.InsertChunksNoRefresh(ctx, chunks, baseName, datasetID, language)
+	}
+	return eng.InsertChunks(ctx, chunks, baseName, datasetID, language)
+}
+
+func writeStructureBatchesTwoPhase(ctx context.Context, eng engine.DocEngine, baseName, kb string, dataRows, metaRows []map[string]interface{}) error {
+	if len(metaRows) == 0 {
+		if len(dataRows) == 0 {
+			return nil
+		}
+		// Defensive fallback: if no meta rows exist, run all non-final data
+		// batches with NoRefresh and flush visibility on the final data batch.
+		split := ((len(dataRows) - 1) / writeMergedBatchSize) * writeMergedBatchSize
+		if split > 0 {
+			jobs := make([]CompilerJob, 0, split/writeMergedBatchSize)
+			for start := 0; start < split; start += writeMergedBatchSize {
+				batch := dataRows[start : start+writeMergedBatchSize]
+				jobs = append(jobs, func() error {
+					_, err := insertChunksNoRefresh(ctx, eng, batch, baseName, kb, "")
+					return err
+				})
+			}
+			if err := runCompilerWriteJobs(ctx, jobs); err != nil {
+				return err
+			}
+		}
+		_, err := eng.InsertChunks(ctx, dataRows[split:], baseName, kb, "")
+		return err
+	}
+
+	if len(dataRows) > 0 {
+		jobs := make([]CompilerJob, 0, (len(dataRows)+writeMergedBatchSize-1)/writeMergedBatchSize)
+		for start := 0; start < len(dataRows); start += writeMergedBatchSize {
+			end := start + writeMergedBatchSize
+			if end > len(dataRows) {
+				end = len(dataRows)
+			}
+			batch := dataRows[start:end]
+			jobs = append(jobs, func() error {
+				_, err := insertChunksNoRefresh(ctx, eng, batch, baseName, kb, "")
+				return err
+			})
+		}
+		if err := runCompilerWriteJobs(ctx, jobs); err != nil {
+			return err
+		}
+	}
+
+	// Phase 2: all preceding entity/relation batches succeeded. Write the
+	// kg_build_meta marker batch(es) last, with refresh="wait_for" on the final
+	// batch so every preceding row becomes searchable atomically.
+	for start := 0; start < len(metaRows); start += writeMergedBatchSize {
+		end := start + writeMergedBatchSize
+		if end > len(metaRows) {
+			end = len(metaRows)
+		}
+		batch := metaRows[start:end]
+		if end < len(metaRows) {
+			if _, err := insertChunksNoRefresh(ctx, eng, batch, baseName, kb, ""); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := eng.InsertChunks(ctx, batch, baseName, kb, ""); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

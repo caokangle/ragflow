@@ -23,6 +23,7 @@ func (e textCropEngine) RenderPageImage(int, float64) (image.Image, error) {
 }
 
 func TestCropImageChunksPreservesCompleteTextLines(t *testing.T) {
+	t.Setenv("RAGFLOW_PDF_CROP_TEXT_CHUNKS", "true")
 	page := image.NewRGBA(image.Rect(0, 0, 240, 400))
 	for y := 0; y < 400; y++ {
 		for x := 0; x < 240; x++ {

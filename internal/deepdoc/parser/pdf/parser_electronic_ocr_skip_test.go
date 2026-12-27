@@ -42,16 +42,18 @@ func TestSkipElectronicOCRDetect_EnvValues(t *testing.T) {
 		env  string
 		want bool
 	}{
-		{"", false},
-		{"0", false},
-		{"false", false},
-		{"no", false},
-		{"invalid", false},
+		{"", true},
+		{"invalid", true},
 		{"1", true},
 		{"true", true},
 		{"TRUE", true},
 		{"yes", true},
 		{" Yes ", true},
+		{"0", false},
+		{"false", false},
+		{"FALSE", false},
+		{"no", false},
+		{" No ", false},
 	}
 	for _, tc := range cases {
 		t.Run("env_"+tc.env, func(t *testing.T) {
@@ -83,8 +85,8 @@ func TestProcessPage_SkipElectronicOCRDetectToggle(t *testing.T) {
 		{X0: 280, Y0: 650, X1: 750, Y1: 650, X2: 750, Y2: 720, X3: 280, Y3: 720},
 	}
 
-	t.Run("default off calls OCRDetect on clean electronic page", func(t *testing.T) {
-		t.Setenv("RAGFLOW_DEEPDOC_SKIP_ELECTRONIC_OCR_DETECT", "")
+	t.Run("explicit false calls OCRDetect on clean electronic page", func(t *testing.T) {
+		t.Setenv("RAGFLOW_DEEPDOC_SKIP_ELECTRONIC_OCR_DETECT", "false")
 		eng := &MockEngine{
 			NumPages: 1,
 			RenderW:  2000,
@@ -103,21 +105,21 @@ func TestProcessPage_SkipElectronicOCRDetectToggle(t *testing.T) {
 		p := NewParser(pdf.DefaultParserConfig())
 		res := p.processPage(t.Context(), eng, 0, analyzer, NewTableBuilderFor(analyzer))
 		if analyzer.ocrDetectCalls.Load() != 1 {
-			t.Fatalf("ocrDetectCalls = %d, want 1 when toggle is off", analyzer.ocrDetectCalls.Load())
+			t.Fatalf("ocrDetectCalls = %d, want 1 when toggle is explicitly false", analyzer.ocrDetectCalls.Load())
 		}
 		if analyzer.dlaCalls.Load() != 1 {
 			t.Fatalf("dlaCalls = %d, want 1", analyzer.dlaCalls.Load())
 		}
 		if !res.OCRUsed {
-			t.Fatal("expected OCRUsed=true when toggle is off")
+			t.Fatal("expected OCRUsed=true when toggle is explicitly false")
 		}
 		if len(res.Boxes) == 0 {
 			t.Fatal("expected non-empty boxes")
 		}
 	})
 
-	t.Run("enabled skips OCRDetect on clean page while keeping DLA and TSR", func(t *testing.T) {
-		t.Setenv("RAGFLOW_DEEPDOC_SKIP_ELECTRONIC_OCR_DETECT", "true")
+	t.Run("default unset skips OCRDetect on clean page while keeping DLA and TSR", func(t *testing.T) {
+		t.Setenv("RAGFLOW_DEEPDOC_SKIP_ELECTRONIC_OCR_DETECT", "")
 		eng := &MockEngine{
 			NumPages: 1,
 			RenderW:  2000,
@@ -136,7 +138,7 @@ func TestProcessPage_SkipElectronicOCRDetectToggle(t *testing.T) {
 		p := NewParser(pdf.DefaultParserConfig())
 		res := p.processPage(t.Context(), eng, 0, analyzer, NewTableBuilderFor(analyzer))
 		if analyzer.ocrDetectCalls.Load() != 0 {
-			t.Fatalf("ocrDetectCalls = %d, want 0 when toggle is enabled on clean electronic page", analyzer.ocrDetectCalls.Load())
+			t.Fatalf("ocrDetectCalls = %d, want 0 by default on clean electronic page", analyzer.ocrDetectCalls.Load())
 		}
 		if analyzer.ocrRecognizeCalls.Load() != 0 {
 			t.Fatalf("ocrRecognizeCalls = %d, want 0", analyzer.ocrRecognizeCalls.Load())
@@ -160,6 +162,61 @@ func TestProcessPage_SkipElectronicOCRDetectToggle(t *testing.T) {
 		}
 		if len(res.Tables) != 1 {
 			t.Fatalf("tables = %d, want 1 (TSR table extraction must remain intact)", len(res.Tables))
+		}
+	})
+
+	t.Run("default still runs OCRDetect on sparse header or short garbled pages", func(t *testing.T) {
+		t.Setenv("RAGFLOW_DEEPDOC_SKIP_ELECTRONIC_OCR_DETECT", "")
+
+		shortGarbled := make([]pdf.TextChar, 18)
+		for i := range shortGarbled {
+			shortGarbled[i] = pdf.TextChar{
+				X0:         float64(10 + i*5),
+				X1:         float64(14 + i*5),
+				Top:        10,
+				Bottom:     22,
+				Text:       "\uE001",
+				PageNumber: 0,
+			}
+		}
+		whitespaceOnly := []pdf.TextChar{
+			{X0: 10, X1: 200, Top: 10, Bottom: 22, Text: "                    ", PageNumber: 0},
+		}
+		sparseHeader := []pdf.TextChar{
+			{X0: 100, X1: 150, Top: 10, Bottom: 22, Text: "Page 1", PageNumber: 0},
+		}
+
+		for _, tc := range []struct {
+			name  string
+			chars []pdf.TextChar
+		}{
+			{"sparse page-number header", sparseHeader},
+			{"whitespace-only chars", whitespaceOnly},
+			{"short garbled below 20-char floor", shortGarbled},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				eng := &MockEngine{
+					NumPages: 1,
+					RenderW:  2000,
+					RenderH:  3000,
+					Chars:    map[int][]pdf.TextChar{0: tc.chars},
+				}
+				analyzer := &countingDocAnalyzer{
+					MockDocAnalyzer: &MockDocAnalyzer{
+						Healthy:  true,
+						OCRBoxes: ocrBoxes,
+						OCRTexts: []pdf.OCRText{{Text: "Recognized body", Confidence: 0.95}},
+					},
+				}
+				p := NewParser(pdf.DefaultParserConfig())
+				res := p.processPage(t.Context(), eng, 0, analyzer, NewTableBuilderFor(analyzer))
+				if analyzer.ocrDetectCalls.Load() != 1 {
+					t.Fatalf("ocrDetectCalls = %d, want 1 for %s", analyzer.ocrDetectCalls.Load(), tc.name)
+				}
+				if !res.OCRUsed {
+					t.Fatalf("expected OCRUsed=true for %s", tc.name)
+				}
+			})
 		}
 	})
 

@@ -44,12 +44,12 @@ func TestTokenizerComponent_Embedding_SkipsOnlyEmptyTableChunk(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Invoke: %v", err)
 	}
-	// One title encode plus one content encode for the surviving chunk.
-	if got := stub.calls.Load(); got != 2 {
-		t.Fatalf("embedder calls = %d, want 2 (title + the one chunk with text)", got)
+	// Title is merged into the first content batch for the single surviving chunk.
+	if got := stub.calls.Load(); got != 1 {
+		t.Fatalf("embedder calls = %d, want 1 (title + the one chunk with text merged)", got)
 	}
-	if len(stub.callInputs) != 2 || len(stub.callInputs[1]) != 1 || stub.callInputs[1][0] != "real text" {
-		t.Fatalf("content call inputs = %v, want [real text]", stub.callInputs)
+	if len(stub.callInputs) != 1 || len(stub.callInputs[0]) != 2 || stub.callInputs[0][0] != "doc.pdf" || stub.callInputs[0][1] != "real text" {
+		t.Fatalf("call inputs = %v, want [[doc.pdf real text]]", stub.callInputs)
 	}
 	chunks, _ := schema.ChunkCarrierToMaps(out["chunks"])
 	if len(chunks) != 2 {

@@ -80,6 +80,7 @@ func newMultiPagePDFFixture(t *testing.T, pageCount int) []byte {
 }
 
 func TestOneChunker_PDFPreviewCropping(t *testing.T) {
+	t.Setenv("RAGFLOW_PDF_CROP_TEXT_CHUNKS", "true")
 	twoPagePDF := newMultiPagePDFFixture(t, 2)
 
 	setupEnv := func(t *testing.T, pdfData []byte) (storage.Storage, func()) {

@@ -72,39 +72,46 @@ type embedder struct {
 	resolve  func(ctx context.Context, tenantID, embdID string) (*models.EmbeddingModel, error)
 }
 
+func (e *embedder) currentModel() *models.EmbeddingModel {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.model
+}
+
 func (e *embedder) MaxTokens() int {
-	if e == nil || e.model == nil {
+	mdl := e.currentModel()
+	if mdl == nil {
 		return 0
 	}
-	return e.model.MaxTokens
+	return mdl.MaxTokens
 }
 
 // ResolveMaxTokens is the input window to actually honour: the model's declared
 // value, then the provider catalog's context_length, then a conservative
 // default. MaxTokens() stays as the raw declaration for compatibility.
 func (e *embedder) ResolveMaxTokens() int {
-	if e == nil || e.model == nil {
+	mdl := e.currentModel()
+	if mdl == nil {
 		return tokenizer.EmbeddingTokenLimitDefault
 	}
-	return tokenizer.ResolveEmbeddingMaxTokens(e.model.ResolveMaxTokens(), 0)
+	return tokenizer.ResolveEmbeddingMaxTokens(mdl.ResolveMaxTokens(), 0)
 }
 
 func (e *embedder) BatchSize() int {
-	if e == nil || e.model == nil {
+	mdl := e.currentModel()
+	if mdl == nil {
 		return models.DefaultEmbeddingBatchSize
 	}
-	return e.model.ResolveBatchSize()
+	return mdl.ResolveBatchSize()
 }
 
-// limiter returns the counter+margin+calibration for this embedding model.
-//
-// A model that declares a tokenizer family whose asset is not on disk is an ERROR, not
-// a warning: the calibrated cl100k fallback counts a different tokenizer (cl100k
-// under-counts XLM-R on some content, and an under-count is what makes a provider answer
-// 400), so carrying on would trade away the exactness these counters exist for. Trim()
-// cannot report it - the EmbedderTrimmer seam returns no error - so it surfaces on the
-// first Encode(), which every ingest reaches.
-func (e *embedder) limiter() tokenizer.Limiter {
+// limiterAndErr returns the counter+margin+calibration for this embedding model
+// along with any initialization error, safely guarded by e.mu so concurrent
+// Tokenizer batch workers can invoke Encode safely even across group failover.
+func (e *embedder) limiterAndErr() (tokenizer.Limiter, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if !e.limiterReady {
@@ -113,14 +120,23 @@ func (e *embedder) limiter() tokenizer.Limiter {
 		if e.model != nil {
 			id = e.model.ResolveTokenizerID()
 		}
+		quota := providerQuotaKey("embedder:unknown")
+		if e.model != nil {
+			quota = providerQuotaKey(e.model.QuotaKey())
+		}
 		if id != "" && !tokenizer.CounterExact(id) {
 			e.limiterErr = fmt.Errorf(
 				"embedding tokenizer %q is declared for %s but its asset is unavailable (check that deps/huggingface.co is present; run `uv run deps/download_deps.py`): refusing to count with the calibrated estimate",
-				id, e.quotaKey())
+				id, quota)
 		}
-		e.limiterVal = tokenizer.LimiterFor(id, string(e.quotaKey()), tokenizer.DefaultCalibration())
+		e.limiterVal = tokenizer.LimiterFor(id, string(quota), tokenizer.DefaultCalibration())
 	}
-	return e.limiterVal
+	return e.limiterVal, e.limiterErr
+}
+
+func (e *embedder) limiter() tokenizer.Limiter {
+	lim, _ := e.limiterAndErr()
+	return lim
 }
 
 // Trim cuts text down to what this model accepts. This implements the
@@ -143,15 +159,20 @@ func (e *embedder) Trim(text string) (string, int) {
 //  3. It records an over-limit rejection against the calibration, so the next
 //     attempt - and the next document - starts from a tighter bound.
 func (e *embedder) Encode(ctx context.Context, texts []string) ([]componentpkg.EmbeddingResult, error) {
-	if e.model.ModelDriver == nil {
-		return nil, fmt.Errorf("embedder: embedding model driver is nil for model %v", e.model.ModelName)
+	mdl := e.currentModel()
+	if mdl == nil || mdl.ModelDriver == nil {
+		var name any
+		if mdl != nil {
+			name = mdl.ModelName
+		}
+		return nil, fmt.Errorf("embedder: embedding model driver is nil for model %v", name)
 	}
 	if len(texts) == 0 {
 		return []componentpkg.EmbeddingResult{}, nil
 	}
-	limiter := e.limiter()
-	if e.limiterErr != nil {
-		return nil, e.limiterErr
+	limiter, limiterErr := e.limiterAndErr()
+	if limiterErr != nil {
+		return nil, limiterErr
 	}
 	maxTokens := e.ResolveMaxTokens()
 	cal, calKey := limiter.Calibration()
@@ -176,7 +197,7 @@ func (e *embedder) Encode(ctx context.Context, texts []string) ([]componentpkg.E
 			cal.ObserveOverLimit(calKey, slices.Max(own), maxTokens)
 		}
 		common.Warn("embedding input over the model limit; shrinking and retrying",
-			zap.String("model", derefString(e.model.ModelName)),
+			zap.String("model", derefString(mdl.ModelName)),
 			zap.Int("limit", limit),
 			zap.String("counter", limiter.Counter().ID()),
 			zap.Float64("ratio", limiter.Ratio()))
@@ -267,7 +288,11 @@ func (e *embedder) embedWithRetry(ctx context.Context, texts []string) ([]models
 			return nil, 0, cerr
 		}
 		usage := &common.ModelUsage{StartAt: time.Now()}
-		embeds, err = e.model.Embed(ctx, req, config, usage)
+		mdl := e.currentModel()
+		if mdl == nil {
+			return nil, 0, fmt.Errorf("embedder: embedding model is nil")
+		}
+		embeds, err = mdl.Embed(ctx, req, config, usage)
 		if err == nil {
 			return embeds, usage.InputTokens, nil
 		}
@@ -576,10 +601,11 @@ func waitOutCooldown(ctx context.Context, key providerQuotaKey) error {
 // comes from the model (EmbeddingModel.QuotaKey) so every embedder - ingestion,
 // dataset nav, the knowledge compiler - learns the same ratio for a deployment.
 func (e *embedder) quotaKey() providerQuotaKey {
-	if e == nil || e.model == nil {
+	mdl := e.currentModel()
+	if mdl == nil {
 		return providerQuotaKey("embedder:unknown")
 	}
-	return providerQuotaKey(e.model.QuotaKey())
+	return providerQuotaKey(mdl.QuotaKey())
 }
 
 // derefString safely dereferences an optional string.

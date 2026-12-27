@@ -491,9 +491,8 @@ func (pm *ProviderManager) GetModelByNameOrAlias(modelName string) *Model {
 }
 
 // DefaultEmbeddingBatchSize is the fallback per-request embedding input count
-// when a model reports no batch_size capability (mirrors Python's
-// settings.EMBEDDING_BATCH_SIZE).
-const DefaultEmbeddingBatchSize = 16
+// when a model reports no batch_size capability.
+const DefaultEmbeddingBatchSize = 64
 
 // GetEmbeddingBatchSize returns the max texts per Embed request for the named
 // model. It consults the model provider capability (batch_size, added to

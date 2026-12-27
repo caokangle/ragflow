@@ -252,13 +252,25 @@ func preferredEntityType(existing, incoming string) string {
 	return incoming
 }
 
-func mergeEntitiesByName(existing, incoming common.Product) map[string]any {
-	merged := parsePayload(existing.Content)
-	if merged == nil {
-		merged = map[string]any{}
+func clonePayloadMap(src map[string]any) map[string]any {
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = v
 	}
-	existingPayload := parsePayload(existing.Content)
-	incomingPayload := parsePayload(incoming.Content)
+	return dst
+}
+
+func descriptionContainsLine(existing, line string) bool {
+	for _, part := range strings.Split(existing, "\n") {
+		if strings.EqualFold(strings.TrimSpace(part), line) {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeEntityPayloadsByName(existingPayload, incomingPayload map[string]any) map[string]any {
+	merged := clonePayloadMap(existingPayload)
 	for key, value := range incomingPayload {
 		if _, exists := merged[key]; !exists || strings.TrimSpace(stringOf(merged[key])) == "" {
 			merged[key] = value
@@ -267,7 +279,7 @@ func mergeEntitiesByName(existing, incoming common.Product) map[string]any {
 	merged["type"] = preferredEntityType(stringOf(existingPayload["type"]), stringOf(incomingPayload["type"]))
 	left := strings.TrimSpace(stringOf(existingPayload["description"]))
 	right := strings.TrimSpace(stringOf(incomingPayload["description"]))
-	if left != "" && right != "" && !strings.EqualFold(left, right) {
+	if left != "" && right != "" && !descriptionContainsLine(left, right) {
 		merged["description"] = left + "\n" + right
 	} else if left != "" {
 		merged["description"] = left
@@ -276,6 +288,10 @@ func mergeEntitiesByName(existing, incoming common.Product) map[string]any {
 	}
 	merged["aliases"] = unionOrdered(toStrings(merged["aliases"]), toStrings(incomingPayload["aliases"]))
 	return merged
+}
+
+func mergeEntitiesByName(existing, incoming common.Product) map[string]any {
+	return mergeEntityPayloadsByName(parsePayload(existing.Content), parsePayload(incoming.Content))
 }
 
 // buildReplacement folds an LLM-merged payload back into a replacement Product

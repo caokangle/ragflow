@@ -36,6 +36,7 @@ import (
 // A text chunk with positions gets a rendered preview; a chunk without
 // positions is left untouched.
 func TestCropTitleChunks_CropsPositionedChunk(t *testing.T) {
+	t.Setenv("RAGFLOW_PDF_CROP_TEXT_CHUNKS", "true")
 	ctx := context.Background()
 	pos := jsonPositions(t, []float64{1, 10, 100, 10, 100})
 	in := []map[string]any{

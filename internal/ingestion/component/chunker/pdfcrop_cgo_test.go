@@ -77,6 +77,7 @@ func jsonFlatPosition(t *testing.T, row []float64) json.RawMessage {
 }
 
 func TestNeedsCrop(t *testing.T) {
+	t.Setenv("RAGFLOW_PDF_CROP_TEXT_CHUNKS", "true")
 	cases := []struct {
 		name string
 		ck   schema.ChunkDoc
@@ -167,6 +168,7 @@ func TestCropImageChunks_PositionFallback(t *testing.T) {
 }
 
 func TestCropImageChunks_CropsImageTableAndText(t *testing.T) {
+	t.Setenv("RAGFLOW_PDF_CROP_TEXT_CHUNKS", "true")
 	ctx := context.Background()
 	// 1-based JSON position (1) must be rendered as 0-based page 0.
 	eng := assertZeroPageEngine{}
@@ -215,6 +217,7 @@ func TestCropImageChunks_CropsImageTableAndText(t *testing.T) {
 // type is already on doc_type_kwd. needsCrop reads DocType so image/table/text
 // regions are cropped on demand.
 func TestCropImageChunks_DocTypeFallbackCropsImageTableText(t *testing.T) {
+	t.Setenv("RAGFLOW_PDF_CROP_TEXT_CHUNKS", "true")
 	ctx := context.Background()
 	eng := assertZeroPageEngine{}
 	pos := jsonPositions(t, []float64{1, 10, 100, 10, 100})

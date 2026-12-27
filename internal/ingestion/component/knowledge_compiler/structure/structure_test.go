@@ -962,43 +962,37 @@ func structureEmbedDetails(t *testing.T, chunks []common.Chunk) ([]runtime.Progr
 }
 
 func TestStructureEmbedPositionCountsOnlyEmbeddableBatches(t *testing.T) {
-	// Three packs, the middle one empty: positions must count only the two
-	// batches that actually embed, not the raw pack index.
+	// Three packs, the middle one empty: pre-merge consolidates extracted
+	// batches into a single batched embed pass and reports 1/1 completion.
 	details, _ := structureEmbedDetails(t, []common.Chunk{
 		{ID: "c1", Text: "Alpha is a Beta. PAD_A"},
 		{ID: "c2", Text: ""},
 		{ID: "c3", Text: "Beta related to Gamma. PAD_C"},
 	})
-	if len(details) != 2 {
-		t.Fatalf("embed details = %+v, want 2 positions", details)
+	if len(details) != 1 {
+		t.Fatalf("embed details = %+v, want 1 terminal position", details)
 	}
-	if details[0].Current != 1 || details[0].Total != 2 {
-		t.Errorf("first position = %d/%d, want 1/2", details[0].Current, details[0].Total)
-	}
-	if details[1].Current != 2 || details[1].Total != 2 {
-		t.Errorf("final position = %d/%d, want 2/2", details[1].Current, details[1].Total)
+	if details[0].Current != 1 || details[0].Total != 1 {
+		t.Errorf("position = %d/%d, want 1/1", details[0].Current, details[0].Total)
 	}
 }
 
 func TestStructureEmbedPositionReachesTotalWhenLastBatchEmpty(t *testing.T) {
-	// Adversarial: the last pack is empty, so the raw index would stop at 2/3
-	// and the phase would never report a complete position.
+	// Adversarial: the last pack is empty; the single pre-merged embed pass
+	// still reports a complete 1/1 position.
 	details, _ := structureEmbedDetails(t, []common.Chunk{
 		{ID: "c1", Text: "Alpha is a Beta. PAD_A"},
 		{ID: "c2", Text: "Beta related to Gamma. PAD_C"},
 		{ID: "c3", Text: ""},
 	})
-	if len(details) != 2 {
-		t.Fatalf("embed details = %+v, want 2 positions", details)
+	if len(details) != 1 {
+		t.Fatalf("embed details = %+v, want 1 terminal position", details)
 	}
-	if details[len(details)-1].Current != 2 || details[len(details)-1].Total != 2 {
-		t.Errorf("final position = %d/%d, want 2/2", details[len(details)-1].Current, details[len(details)-1].Total)
+	if details[0].Current != 1 || details[0].Total != 1 {
+		t.Errorf("final position = %d/%d, want 1/1", details[0].Current, details[0].Total)
 	}
 }
 
-// TestStructureBatchCap locks the STRUCT_MAX_CHUNKS_PER_BATCH env override:
-// invalid or non-positive values disable the cap (return 0), and a positive
-// value sets the cap.
 func TestStructureEmbedMessageUsesEmbeddableTotal(t *testing.T) {
 	_, messages := structureEmbedDetails(t, []common.Chunk{
 		{ID: "c1", Text: "Alpha is a Beta. PAD_A"},
@@ -1007,19 +1001,12 @@ func TestStructureEmbedMessageUsesEmbeddableTotal(t *testing.T) {
 	})
 	var embeds []string
 	for _, m := range messages {
-		if strings.Contains(m, "embedded batch") {
+		if strings.Contains(m, "pre-merged row(s)") {
 			embeds = append(embeds, m)
 		}
 	}
-	if len(embeds) != 2 {
-		t.Fatalf("embed messages = %v, want 2", embeds)
-	}
-	// Must agree with the detail channel: 2 embeddable batches, not 3 packs.
-	if !strings.Contains(embeds[0], "embedded batch 1/2") {
-		t.Errorf("first embed message = %q, want 1/2", embeds[0])
-	}
-	if !strings.Contains(embeds[len(embeds)-1], "embedded batch 2/2") {
-		t.Errorf("final embed message = %q, want 2/2", embeds[len(embeds)-1])
+	if len(embeds) != 1 {
+		t.Fatalf("embed messages = %v, want 1", embeds)
 	}
 }
 

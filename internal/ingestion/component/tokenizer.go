@@ -81,9 +81,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
@@ -423,14 +427,17 @@ func (c *TokenizerComponent) Invoke(ctx context.Context, db *gorm.DB, inputs map
 		"chunks": schema.ChunkDocsToMaps(chunks),
 	}
 	copyPipelineControlValues(out, inputs)
+	upstreamTokens, hasUpstreamTokens := readTokenizerUpstreamEmbeddingTokens(inputs)
 
 	if shouldHaveEmbedding(c.param.SearchMethod, kbID) {
 		chunks, tokenCount, err := c.embedChunks(ctx, tenantID, kbID, name, chunks, chunkcache.Client())
 		if err != nil {
 			return nil, err
 		}
-		out["embedding_token_consumption"] = tokenCount
+		out["embedding_token_consumption"] = upstreamTokens + tokenCount
 		out["chunks"] = schema.ChunkDocsToMaps(chunks)
+	} else if hasUpstreamTokens && upstreamTokens > 0 {
+		out["embedding_token_consumption"] = upstreamTokens
 	}
 	if err := validateTokenizerOutputs(chunks, c.param.SearchMethod, c.param.Fields, kbID); err != nil {
 		return nil, err
@@ -441,6 +448,58 @@ func (c *TokenizerComponent) Invoke(ctx context.Context, db *gorm.DB, inputs map
 		zap.Int("output_chunks", len(chunks)),
 	)
 	return out, nil
+}
+
+const defaultTokenizerEmbeddingConcurrency = 4
+
+func tokenizerEmbeddingConcurrency() int {
+	if v := strings.TrimSpace(os.Getenv("TOKENIZER_EMBEDDING_CONCURRENCY")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return defaultTokenizerEmbeddingConcurrency
+}
+
+func readTokenizerUpstreamEmbeddingTokens(inputs map[string]any) (int, bool) {
+	if inputs == nil {
+		return 0, false
+	}
+	raw, exists := inputs["embedding_token_consumption"]
+	if !exists || raw == nil {
+		return 0, false
+	}
+	switch v := raw.(type) {
+	case int:
+		if v < 0 {
+			return 0, true
+		}
+		return v, true
+	case int64:
+		if v < 0 {
+			return 0, true
+		}
+		return int(v), true
+	case float64:
+		if v < 0 {
+			return 0, true
+		}
+		return int(v), true
+	default:
+		return 0, false
+	}
+}
+
+// hasPrecomputedCompiledVector reports whether ck is a compiled knowledge row
+// (carrying a non-empty compile_kwd) that already has a valid non-empty vector
+// computed upstream by the Compiler component. Reusing it avoids duplicate
+// embedding calls while preserving the Compiler's exact vector.
+func hasPrecomputedCompiledVector(ck schema.ChunkDoc) bool {
+	compileKwd, ok := ck.GetExtraString("compile_kwd")
+	if !ok || strings.TrimSpace(compileKwd) == "" {
+		return false
+	}
+	return hasEmbeddingVector(ck)
 }
 
 func copyPipelineControlValues(output, input map[string]any) {
@@ -503,6 +562,12 @@ func (c *TokenizerComponent) embedChunks(ctx context.Context, tenantID, kbID, na
 	// text for non-empty input.
 	emptyAfterTrim := 0
 	for i, ck := range chunks {
+		// Compiled knowledge rows (compile_kwd != "") already carry vectors
+		// computed by the upstream Compiler; reuse them directly instead of
+		// re-embedding the same rows a second time.
+		if hasPrecomputedCompiledVector(ck) {
+			continue
+		}
 		raw := concatFields(ck, c.param.Fields)
 		// parity: strip table-structure tags
 		// before the emptiness check and embed the stripped text, so an
@@ -585,67 +650,142 @@ func (c *TokenizerComponent) embedChunks(ctx context.Context, tenantID, kbID, na
 		tokenCount  int
 		hasTitleVec bool
 	)
-	// go_intentional (A3): when the upstream name is empty we skip title
-	// weighting entirely (hasTitleVec stays false, so the merged vector is the
-	// content vector alone). From the end-user perspective an empty title must
-	// not contribute the filename embedding weight; the DSL instead
-	// computes 0.1*emb(""), injecting an undefined bias into every chunk. Go's
-	// skip is the correct behavior (go_intentional). Do NOT "align" this to
-	// the DSL.
-	if trimmedName == "" {
-		common.Warn("Tokenizer: empty name provided from upstream, embedding will skip title weighting")
-	} else {
-		// Encode the raw name verbatim (no TrimSpace) so the embedding matches
-		// the upstream tokenizer contract, which passes the name through without
-		// trimming. The empty-name guard above still uses TrimSpace to match the
-		// upstream empty-name check.
-		finish := runtime.TrackIO(ctx, "Tokenizer", "Embedding title", "chunks=1")
-		titleResults, err := embedder.Encode(ctx, []string{name})
-		finish()
-		if err != nil {
-			return nil, 0, fmt.Errorf("tokenizer: encode title: %w", err)
-		}
-		if len(titleResults) != 1 {
-			return nil, 0, fmt.Errorf("tokenizer: encode title returned %d vectors for 1 chunk", len(titleResults))
-		}
-		titleVec = titleResults[0].Vector
-		tokenCount = titleResults[0].TokenCount
-		hasTitleVec = true
-	}
-
-	contentResults := make([]EmbeddingResult, 0, len(texts))
 	batchSize := embedder.BatchSize()
 	if batchSize <= 0 {
 		return nil, 0, fmt.Errorf("tokenizer: embedder reported non-positive batch size %d", batchSize)
 	}
+
+	// go_intentional (A3): when the upstream name is empty we skip title
+	// weighting entirely (hasTitleVec stays false, so the merged vector is the
+	// content vector alone). When non-empty, prepend raw name verbatim into the
+	// first embedding batch so small documents pay a single HTTP round-trip
+	// instead of an extra batch=1 title request.
+	includeTitle := trimmedName != ""
+	var allInputs []string
+	if !includeTitle {
+		common.Warn("Tokenizer: empty name provided from upstream, embedding will skip title weighting")
+		allInputs = texts
+	} else {
+		allInputs = make([]string, 0, len(texts)+1)
+		allInputs = append(allInputs, name)
+		allInputs = append(allInputs, texts...)
+	}
+
 	embedTotal := cacheHits + len(texts)
 	// One counter drives both the document fraction and the chunk:embed detail.
 	// It establishes 0/embedTotal before the first (slow) encode and pins the
 	// terminal position via Finish, replacing the special-case all-cached branch.
 	embedCounter := progress.NewCounter(ctx, progress.UnitChunkEmbed, uint32(embedTotal), progress.Window{Span: 1})
-	for start := 0; start < len(texts); start += batchSize {
-		end := start + batchSize
-		if end > len(texts) {
-			end = len(texts)
+
+	var allResults []EmbeddingResult
+	if len(allInputs) > 0 {
+		numBatches := (len(allInputs) + batchSize - 1) / batchSize
+		slotResults := make([][]EmbeddingResult, numBatches)
+		var doneChunks atomic.Int64
+		doneChunks.Store(int64(cacheHits))
+
+		runBatch := func(batchCtx context.Context, b int) error {
+			if err := batchCtx.Err(); err != nil {
+				return err
+			}
+			start := b * batchSize
+			end := start + batchSize
+			if end > len(allInputs) {
+				end = len(allInputs)
+			}
+			finish := runtime.TrackIO(batchCtx, "Tokenizer", "Embedding chunks", fmt.Sprintf("batch=%d/%d chunks=%d", b+1, numBatches, end-start))
+			batchResults, err := embedder.Encode(batchCtx, allInputs[start:end])
+			finish()
+			if err != nil {
+				if includeTitle && b == 0 && len(texts) == 0 {
+					return fmt.Errorf("tokenizer: encode title: %w", err)
+				}
+				return fmt.Errorf("tokenizer: encode: %w", err)
+			}
+			if len(batchResults) != end-start {
+				if includeTitle && b == 0 && len(texts) == 0 {
+					return fmt.Errorf("tokenizer: encode title returned %d vectors for 1 chunk", len(batchResults))
+				}
+				return fmt.Errorf("tokenizer: encode returned %d vectors for %d chunks", len(batchResults), end-start)
+			}
+			slotResults[b] = batchResults
+			completedInBatch := end - start
+			if includeTitle && b == 0 {
+				completedInBatch--
+			}
+			if completedInBatch > 0 {
+				done := doneChunks.Add(int64(completedInBatch))
+				embedCounter.Report(uint32(done), uint32(embedTotal))
+			}
+			return nil
 		}
-		batch := start/batchSize + 1
-		batchTotal := (len(texts) + batchSize - 1) / batchSize
-		finish := runtime.TrackIO(ctx, "Tokenizer", "Embedding chunks", fmt.Sprintf("batch=%d/%d chunks=%d", batch, batchTotal, end-start))
-		batchResults, err := embedder.Encode(ctx, texts[start:end])
-		finish()
-		if err != nil {
-			return nil, 0, fmt.Errorf("tokenizer: encode: %w", err)
+
+		concurrency := tokenizerEmbeddingConcurrency()
+		if numBatches == 1 || concurrency <= 1 {
+			for b := 0; b < numBatches; b++ {
+				if err := runBatch(ctx, b); err != nil {
+					return nil, 0, err
+				}
+			}
+		} else {
+			workers := concurrency
+			if workers > numBatches {
+				workers = numBatches
+			}
+			batchCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			batchCh := make(chan int, numBatches)
+			for b := 0; b < numBatches; b++ {
+				batchCh <- b
+			}
+			close(batchCh)
+
+			var (
+				wg       sync.WaitGroup
+				errOnce  sync.Once
+				firstErr error
+			)
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for b := range batchCh {
+						if batchCtx.Err() != nil {
+							return
+						}
+						if err := runBatch(batchCtx, b); err != nil {
+							errOnce.Do(func() {
+								firstErr = err
+								cancel()
+							})
+							return
+						}
+					}
+				}()
+			}
+			wg.Wait()
+			if firstErr != nil {
+				return nil, 0, firstErr
+			}
 		}
-		if len(batchResults) != end-start {
-			return nil, 0, fmt.Errorf("tokenizer: encode returned %d vectors for %d chunks", len(batchResults), end-start)
+
+		allResults = make([]EmbeddingResult, 0, len(allInputs))
+		for _, batchResults := range slotResults {
+			for _, result := range batchResults {
+				tokenCount += result.TokenCount
+			}
+			allResults = append(allResults, batchResults...)
 		}
-		for _, result := range batchResults {
-			tokenCount += result.TokenCount
-		}
-		contentResults = append(contentResults, batchResults...)
-		embedCounter.Report(uint32(cacheHits+end), uint32(embedTotal))
 	}
 	embedCounter.Finish()
+
+	contentResults := allResults
+	if includeTitle {
+		titleVec = allResults[0].Vector
+		hasTitleVec = true
+		contentResults = allResults[1:]
+	}
 
 	titleWeight := c.param.FilenameEmbdWeight
 	// Wire freshly embedded content into the resolved slice; cache hits already
