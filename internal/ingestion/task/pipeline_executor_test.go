@@ -195,7 +195,10 @@ func setupPipelineExecutorTestDB(t *testing.T) func() {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(&entity.UserCanvas{}, &entity.PipelineOperationLog{}, &entity.Document{}, &entity.IngestionTask{}); err != nil {
+	if sqlDB, err := db.DB(); err == nil {
+		t.Cleanup(func() { _ = sqlDB.Close() })
+	}
+	if err := db.AutoMigrate(&entity.Knowledgebase{}, &entity.UserCanvas{}, &entity.PipelineOperationLog{}, &entity.Document{}, &entity.IngestionTask{}); err != nil {
 		t.Fatalf("auto-migrate sqlite: %v", err)
 	}
 	origDB := dao.DB
@@ -367,7 +370,7 @@ func TestInsertChunks_BaseNameAndDatasetID(t *testing.T) {
 
 func TestRecordPipelineLog_SharedWriterTerminalWithoutDSL(t *testing.T) {
 	cleanup := setupPipelineExecutorTestDB(t)
-	defer cleanup()
+	t.Cleanup(cleanup)
 	if err := dao.DB.Create(&entity.PipelineOperationLog{
 		ID:              "run-1",
 		DocumentID:      "doc-1",
@@ -413,7 +416,7 @@ func TestRecordPipelineLog_SharedWriterTerminalWithoutDSL(t *testing.T) {
 
 func TestRecordPipelineLogKeepsResolvedVersionWhenTerminalWriterHasNone(t *testing.T) {
 	cleanup := setupPipelineExecutorTestDB(t)
-	defer cleanup()
+	t.Cleanup(cleanup)
 	version := "ver-1"
 	if err := dao.DB.Create(&entity.PipelineOperationLog{
 		ID:                "run-1",
@@ -472,7 +475,7 @@ func TestRecordPipelineLogInternalWriterRejectsMissingRunIdentity(t *testing.T) 
 
 func TestRecordPipelineLog_TerminalWithoutDSLResolvesCanvasTitle(t *testing.T) {
 	cleanup := setupPipelineExecutorTestDB(t)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	if err := dao.DB.Create(&entity.UserCanvas{
 		ID:     "canvas-1",
@@ -543,7 +546,7 @@ func TestRecordPipelineLog_TerminalWithoutDSLResolvesCanvasTitle(t *testing.T) {
 
 func TestRecordPipelineLog_ReusesOpenPreTerminalRow(t *testing.T) {
 	cleanup := setupPipelineExecutorTestDB(t)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	queuedMsg := "Task is queued..."
 	openLog := &entity.PipelineOperationLog{
@@ -623,7 +626,7 @@ func TestRecordPipelineLog_ReusesOpenPreTerminalRow(t *testing.T) {
 // reached the progress sink).
 func TestRecordPipelineLog_KeepsEarlyTimestampWhenDocumentHasNone(t *testing.T) {
 	cleanup := setupPipelineExecutorTestDB(t)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	openedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.Local)
 	queuedMsg := "Task is queued..."
@@ -713,7 +716,7 @@ func TestTerminalDurationAnchorsToProcessBeginAt(t *testing.T) {
 // document.process_duration and the log row agree.
 func TestRecordPipelineLog_TerminalDurationOverridesDocumentCopy(t *testing.T) {
 	cleanup := setupPipelineExecutorTestDB(t)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	if err := dao.DB.Create(&entity.PipelineOperationLog{
 		ID:              "open-log",
@@ -768,7 +771,7 @@ func TestRecordPipelineLog_TerminalDurationOverridesDocumentCopy(t *testing.T) {
 // even touch an open row belonging to another run of the same document.
 func TestRecordPipelineLog_DoesNotAdoptAnotherRunsRow(t *testing.T) {
 	cleanup := setupPipelineExecutorTestDB(t)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	// An open row for the document that belongs to a different run: either the
 	// superseded run's row (cleanup failed) or the replacement run's fresh
@@ -1131,7 +1134,7 @@ func TestPipelineExecutor_Execute_RecordsDoneOperationStatus(t *testing.T) {
 // progress-sink duration.
 func TestPipelineExecutor_Execute_EmptyOutputRecordsTerminalDuration(t *testing.T) {
 	cleanup := setupPipelineExecutorTestDB(t)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	begin := time.Now().Add(-2 * time.Second)
 	if err := dao.DB.Create(&entity.PipelineOperationLog{

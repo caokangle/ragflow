@@ -297,13 +297,26 @@ func (dao *IngestionTaskDAO) CountActiveByDatasetID(ctx context.Context, db *gor
 // DeleteIfTerminal deletes one terminal ingestion task by ID. Cleanup freezes
 // CREATED and SCHEDULED tasks before calling this method; if another writer
 // moves the task back to a non-terminal state, the conditional delete leaves it
-// in place.
+// in place. Legacy migrated ingestion_task_log rows carrying only task_id (with
+// an empty pipeline_log_id) are deleted in the same transaction so a subsequent
+// cache/engine failure and retry can never strand unlinked task logs.
 func (dao *IngestionTaskDAO) DeleteIfTerminal(ctx context.Context, db *gorm.DB, taskID string) (int64, error) {
-	result := db.WithContext(ctx).
-		Where("id = ? AND status IN ?", taskID, []string{common.COMPLETED, common.STOPPED, common.FAILED}).
-		Delete(&entity.IngestionTask{})
-	if result.Error != nil {
-		return 0, result.Error
+	var deleted int64
+	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Where("id = ? AND status IN ?", taskID, []string{common.COMPLETED, common.STOPPED, common.FAILED}).
+			Delete(&entity.IngestionTask{})
+		if result.Error != nil {
+			return result.Error
+		}
+		deleted = result.RowsAffected
+		if deleted == 0 {
+			return nil
+		}
+		return tx.Where("task_id = ? AND (pipeline_log_id = '' OR pipeline_log_id IS NULL)", taskID).
+			Delete(&entity.IngestionTaskLog{}).Error
+	})
+	if err != nil {
+		return 0, err
 	}
-	return result.RowsAffected, nil
+	return deleted, nil
 }

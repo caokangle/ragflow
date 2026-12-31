@@ -426,6 +426,75 @@ func TestIngestionTaskDAODeleteIfTerminalRequiresMatchingTerminalTask(t *testing
 	}
 }
 
+func TestIngestionTaskDAODeleteIfTerminalAtomicallyPurgesLegacyUnlinkedTaskLogs(t *testing.T) {
+	db := setupTaskTestDB(t)
+	emptyLogID := ""
+	boundLogID := "plog-run-1"
+	for _, task := range []*entity.IngestionTask{
+		{ID: "task-terminal", UserID: "user-1", DocumentID: "doc-1", DatasetID: "kb-1", Status: common.COMPLETED},
+		{ID: "task-running", UserID: "user-1", DocumentID: "doc-2", DatasetID: "kb-1", Status: common.RUNNING},
+	} {
+		if err := db.Create(task).Error; err != nil {
+			t.Fatalf("create task %s: %v", task.ID, err)
+		}
+	}
+	if err := db.Create(&[]entity.IngestionTaskLog{
+		{TaskID: "task-terminal", PipelineLogID: &emptyLogID, Checkpoint: entity.JSONMap{}},
+		{TaskID: "task-terminal", PipelineLogID: nil, Checkpoint: entity.JSONMap{}},
+		{TaskID: "task-terminal", PipelineLogID: &boundLogID, Checkpoint: entity.JSONMap{}},
+		{TaskID: "task-running", PipelineLogID: &emptyLogID, Checkpoint: entity.JSONMap{}},
+		{TaskID: "unrelated-orphan", PipelineLogID: &emptyLogID, Checkpoint: entity.JSONMap{}},
+	}).Error; err != nil {
+		t.Fatalf("seed task logs: %v", err)
+	}
+
+	taskDAO := NewIngestionTaskDAO()
+	// Non-terminal task: neither task nor its legacy log may be deleted.
+	deleted, err := taskDAO.DeleteIfTerminal(t.Context(), db, "task-running")
+	if err != nil || deleted != 0 {
+		t.Fatalf("DeleteIfTerminal(running) = (%d, %v), want (0, nil)", deleted, err)
+	}
+	var runningLogs int64
+	if err := db.Model(&entity.IngestionTaskLog{}).Where("task_id = ?", "task-running").Count(&runningLogs).Error; err != nil {
+		t.Fatal(err)
+	}
+	if runningLogs != 1 {
+		t.Fatalf("running task legacy log count = %d, want 1", runningLogs)
+	}
+
+	// Terminal task: task row and its empty/nil pipeline_log_id rows are deleted
+	// atomically, while run-backed logs and unrelated orphan logs stay untouched.
+	deleted, err = taskDAO.DeleteIfTerminal(t.Context(), db, "task-terminal")
+	if err != nil || deleted != 1 {
+		t.Fatalf("DeleteIfTerminal(terminal) = (%d, %v), want (1, nil)", deleted, err)
+	}
+	var unlinkedCount, boundCount, orphanCount int64
+	if err := db.Model(&entity.IngestionTaskLog{}).
+		Where("task_id = ? AND (pipeline_log_id = '' OR pipeline_log_id IS NULL)", "task-terminal").
+		Count(&unlinkedCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&entity.IngestionTaskLog{}).
+		Where("task_id = ? AND pipeline_log_id = ?", "task-terminal", boundLogID).
+		Count(&boundCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&entity.IngestionTaskLog{}).
+		Where("task_id = ?", "unrelated-orphan").
+		Count(&orphanCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if unlinkedCount != 0 {
+		t.Fatalf("legacy unlinked task logs remaining = %d, want 0", unlinkedCount)
+	}
+	if boundCount != 1 {
+		t.Fatalf("run-backed task log count = %d, want 1", boundCount)
+	}
+	if orphanCount != 1 {
+		t.Fatalf("unrelated pre-existing orphan log count = %d, want 1", orphanCount)
+	}
+}
+
 func TestIngestionTaskDAOCountActiveByDatasetIDUsesLatestTask(t *testing.T) {
 	db := setupTaskTestDB(t)
 	if err := db.Exec("DROP INDEX idx_ingestion_task_document_id").Error; err != nil {

@@ -133,6 +133,18 @@ const (
 	deletedDocCleanupRefreshTimeout   = 5 * time.Second
 )
 
+func (u *docStateUpdater) isDatasetDeleted(ctx context.Context, kbID string) bool {
+	if u == nil || u.db == nil || kbID == "" {
+		return false
+	}
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	var existingID string
+	err := u.db.WithContext(checkCtx).Model(&entity.Knowledgebase{}).
+		Select("id").Where("id = ?", kbID).Take(&existingID).Error
+	return errors.Is(err, gorm.ErrRecordNotFound)
+}
+
 func (u *docStateUpdater) purgeDeletedDocumentArtifacts(ctx context.Context, r *taskpkg.PipelineResult) {
 	if r == nil {
 		return
@@ -170,7 +182,7 @@ func (u *docStateUpdater) purgeDeletedDocumentArtifacts(ctx context.Context, r *
 			}
 		}
 	}
-	component.CleanupUploadedChunkImages(cleanupCtx, r.KbID, r.UploadedImageKeys)
+	component.CleanupAbortedChunkImages(cleanupCtx, r.KbID, u.isDatasetDeleted(cleanupCtx, r.KbID), r.UploadedImageKeys)
 }
 
 // removeDroppedChunks deletes the engine rows of the chunks a re-parse did not

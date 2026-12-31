@@ -524,8 +524,17 @@ func (e *recordingGhostCleanupEngine) DeleteMetadata(ctx context.Context, condit
 func TestDocStateUpdater_ContextCanceledWithDeletedDocRunsDetachedRefreshChunksMetadataAndImageCleanup(t *testing.T) {
 	t.Run("cancelled context with deleted document runs full detached ghost cleanup", func(t *testing.T) {
 		db := testutil.SetupTestDB(t)
+		if err := db.Create(&entity.Knowledgebase{
+			ID: "kb-1", TenantID: "tenant-1", Name: "kb-1",
+			CreatedBy: "tenant-1", Permission: "me", EmbdID: "embd-1",
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
 		store := storage.NewMemoryStorage()
 		if err := store.Put(t.Context(), "kb-1", "img-1", []byte("png")); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Put(t.Context(), "kb-1", "sibling-img", []byte("png2")); err != nil {
 			t.Fatal(err)
 		}
 		factory := storage.GetStorageFactory()
@@ -564,6 +573,43 @@ func TestDocStateUpdater_ContextCanceledWithDeletedDocRunsDetachedRefreshChunksM
 		}
 		if store.ObjExist(t.Context(), "kb-1", "img-1") {
 			t.Fatal("uploaded chunk image img-1 survived cancelled-ctx ghost cleanup")
+		}
+		if !store.ObjExist(t.Context(), "kb-1", "sibling-img") {
+			t.Fatal("sibling image in live dataset kb-1 must remain intact")
+		}
+	})
+
+	t.Run("cancelled context with deleted dataset removes resurrected bucket", func(t *testing.T) {
+		db := testutil.SetupTestDB(t)
+		store := storage.NewMemoryStorage()
+		if err := store.Put(t.Context(), "kb-deleted", "late-img-1", []byte("png")); err != nil {
+			t.Fatal(err)
+		}
+		factory := storage.GetStorageFactory()
+		prevStore := factory.GetStorage()
+		factory.SetStorage(store)
+		t.Cleanup(func() { factory.SetStorage(prevStore) })
+
+		eng := &recordingGhostCleanupEngine{}
+		svc := &stubDocStateSvc{applyErr: context.Canceled}
+		u := &docStateUpdater{docSvc: svc, db: db, engine: eng}
+
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		err := u.apply(canceledCtx, &taskpkg.PipelineResult{
+			DocID:             "doc-gone",
+			KbID:              "kb-deleted",
+			TenantID:          "tenant-1",
+			ChunkCount:        1,
+			TokenConsumption:  10,
+			UploadedImageKeys: []string{"late-img-1"},
+		})
+		if !errors.Is(err, taskpkg.ErrDocumentDeleted) {
+			t.Fatalf("apply err = %v, want ErrDocumentDeleted", err)
+		}
+		if store.BucketExists(t.Context(), "kb-deleted") {
+			t.Fatal("resurrected bucket kb-deleted must be removed when dataset is deleted")
 		}
 	})
 

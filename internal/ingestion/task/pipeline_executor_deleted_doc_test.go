@@ -27,6 +27,7 @@ import (
 	enginetypes "ragflow/internal/engine/types"
 	"ragflow/internal/entity"
 	"ragflow/internal/ingestion"
+	"ragflow/internal/ingestion/component"
 	"ragflow/internal/storage"
 )
 
@@ -34,10 +35,21 @@ type recordingExecutorCleanupEngine struct {
 	engine.DocEngine
 	events         []string
 	sawCanceledCtx bool
+	liveChunks     []map[string]any
+	searchErr      error
 }
 
-func (e *recordingExecutorCleanupEngine) Search(context.Context, *enginetypes.SearchRequest) (*enginetypes.SearchResult, error) {
-	return nil, nil
+func (e *recordingExecutorCleanupEngine) Search(_ context.Context, req *enginetypes.SearchRequest) (*enginetypes.SearchResult, error) {
+	if e.searchErr != nil {
+		return nil, e.searchErr
+	}
+	if req != nil && req.Offset > 0 {
+		return &enginetypes.SearchResult{Chunks: nil, Total: int64(len(e.liveChunks))}, nil
+	}
+	if len(e.liveChunks) == 0 {
+		return nil, nil
+	}
+	return &enginetypes.SearchResult{Chunks: e.liveChunks, Total: int64(len(e.liveChunks))}, nil
 }
 
 func (e *recordingExecutorCleanupEngine) RefreshIndex(ctx context.Context, baseName, datasetID string) error {
@@ -62,6 +74,13 @@ func TestProcessOutput_DeletedDocumentSkipsIndexWriteAndCleansImagesWithoutRecre
 	t.Run("document deleted while kb bucket still exists", func(t *testing.T) {
 		cleanup := setupPipelineExecutorTestDB(t)
 		t.Cleanup(cleanup)
+
+		if err := dao.DB.Create(&entity.Knowledgebase{
+			ID: "kb-1", TenantID: "tenant-1", Name: "kb-1",
+			CreatedBy: "tenant-1", Permission: "me", EmbdID: "embd-1",
+		}).Error; err != nil {
+			t.Fatalf("seed knowledgebase: %v", err)
+		}
 
 		store := storage.NewMemoryStorage()
 		if err := store.Put(t.Context(), "kb-1", "img-a", []byte("crop-a")); err != nil {
@@ -234,4 +253,268 @@ func TestProcessOutput_ConcurrentDeleteMidWriteRunsDocIDDeleteFallback(t *testin
 	if store.ObjExist(t.Context(), "kb-1", "img-race") {
 		t.Fatal("uploaded image img-race was not cleaned up on mid-write document deletion")
 	}
+}
+
+type bucketLifecycleRecordingStorage struct {
+	storage.Storage
+	makeBucketCalls   int
+	removeBucketCalls int
+}
+
+func (s *bucketLifecycleRecordingStorage) Put(ctx context.Context, bucket, fnm string, binary []byte, tenantID ...string) error {
+	exists, err := s.Storage.BucketExistsWithError(ctx, bucket)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		s.makeBucketCalls++
+	}
+	return s.Storage.Put(ctx, bucket, fnm, binary, tenantID...)
+}
+
+func (s *bucketLifecycleRecordingStorage) RemoveBucket(ctx context.Context, bucket string) error {
+	s.removeBucketCalls++
+	return s.Storage.RemoveBucket(ctx, bucket)
+}
+
+func TestExecute_MidStageCancelCleansTrackedImagesAndPreservesSiblings(t *testing.T) {
+	cleanup := setupPipelineExecutorTestDB(t)
+	t.Cleanup(cleanup)
+
+	if err := dao.DB.Create(&entity.Knowledgebase{
+		ID: "kb-1", TenantID: "tenant-1", Name: "kb-1",
+		CreatedBy: "tenant-1", Permission: "me", EmbdID: "embd-1",
+	}).Error; err != nil {
+		t.Fatalf("seed knowledgebase: %v", err)
+	}
+	if err := dao.DB.Create(&entity.Document{
+		ID: "doc-1", KbID: "kb-1", ParserID: "naive", ParserConfig: entity.JSONMap{},
+		SourceType: "local", Type: "pdf", CreatedBy: "tenant-1", Suffix: ".pdf",
+	}).Error; err != nil {
+		t.Fatalf("seed document: %v", err)
+	}
+
+	store := storage.NewMemoryStorage()
+	if err := store.Put(t.Context(), "kb-1", "sibling-source.pdf", []byte("sibling-pdf")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(t.Context(), "kb-1", "sibling-crop-1", []byte("sibling-png")); err != nil {
+		t.Fatal(err)
+	}
+	factory := storage.GetStorageFactory()
+	prevStore := factory.GetStorage()
+	factory.SetStorage(store)
+	t.Cleanup(func() { factory.SetStorage(prevStore) })
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	t.Cleanup(cancelRun)
+
+	insertCalled := false
+	svc := mustNewPipelineExecutor(t, makeTaskCtx(), "flow-1", 0).
+		WithLoadDSLFunc(func(context.Context, string) (string, string, error) {
+			return `{"components":{}}`, "", nil
+		}).
+		WithRunPipelineFunc(func(ctx context.Context, _ string) (map[string]any, string, error) {
+			// Real DefaultImageUploader uploads two chunk images before cancellation hits.
+			if _, err := component.DefaultImageUploader(ctx, "kb-1", "doc1-crop-1", []byte("png1")); err != nil {
+				return nil, "", err
+			}
+			if _, err := component.DefaultImageUploader(ctx, "kb-1", "doc1-crop-2", []byte("png2")); err != nil {
+				return nil, "", err
+			}
+			cancelRun()
+			return nil, "", context.Canceled
+		}).
+		WithInsertFunc(func(context.Context, []map[string]any, string, string) ([]string, error) {
+			insertCalled = true
+			return nil, nil
+		})
+
+	_, err := svc.Execute(runCtx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Execute err = %v, want context.Canceled", err)
+	}
+	if insertCalled {
+		t.Fatal("indexWriter.Write must not run after mid-stage cancel")
+	}
+	for _, key := range []string{"doc1-crop-1", "doc1-crop-2"} {
+		if store.ObjExist(t.Context(), "kb-1", key) {
+			t.Fatalf("half-uploaded crop %s survived mid-stage cancellation", key)
+		}
+	}
+	if !store.ObjExist(t.Context(), "kb-1", "sibling-source.pdf") || !store.ObjExist(t.Context(), "kb-1", "sibling-crop-1") {
+		t.Fatal("sibling document source file or crop image in kb-1 was damaged")
+	}
+}
+
+func TestExecute_DeletedDatasetLatePutResurrectsBucketAndColdExitRemovesBucket(t *testing.T) {
+	cleanup := setupPipelineExecutorTestDB(t)
+	t.Cleanup(cleanup)
+
+	recStore := &bucketLifecycleRecordingStorage{Storage: storage.NewMemoryStorage()}
+	// Initial dataset bucket existed, then dataset deletion removed both KB row and bucket.
+	if err := recStore.Storage.Put(t.Context(), "kb-deleted", "old-obj", []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := recStore.Storage.RemoveBucket(t.Context(), "kb-deleted"); err != nil {
+		t.Fatal(err)
+	}
+	if recStore.BucketExists(t.Context(), "kb-deleted") {
+		t.Fatal("precondition: kb-deleted bucket should be removed before late Put")
+	}
+
+	factory := storage.GetStorageFactory()
+	prevStore := factory.GetStorage()
+	factory.SetStorage(recStore)
+	t.Cleanup(func() { factory.SetStorage(prevStore) })
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	t.Cleanup(cancelRun)
+
+	taskCtx := makeTaskCtx()
+	taskCtx.Doc.KbID = "kb-deleted"
+	taskCtx.KB.ID = "kb-deleted"
+
+	svc := mustNewPipelineExecutor(t, taskCtx, "flow-1", 0).
+		WithLoadDSLFunc(func(context.Context, string) (string, string, error) {
+			return `{"components":{}}`, "", nil
+		}).
+		WithRunPipelineFunc(func(ctx context.Context, _ string) (map[string]any, string, error) {
+			// Late uncancelled Put runs after dataset deletion & RemoveBucket,
+			// triggering auto-MakeBucket + PutObject before noticing cancellation.
+			if _, err := component.DefaultImageUploader(ctx, "kb-deleted", "late-crop-1", []byte("png")); err != nil {
+				return nil, "", err
+			}
+			cancelRun()
+			return nil, "", context.Canceled
+		})
+
+	_, err := svc.Execute(runCtx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Execute err = %v, want context.Canceled", err)
+	}
+	if recStore.makeBucketCalls != 1 {
+		t.Fatalf("makeBucketCalls = %d, want 1 (late Put must have auto-created bucket)", recStore.makeBucketCalls)
+	}
+	if recStore.removeBucketCalls != 1 {
+		t.Fatalf("removeBucketCalls = %d, want 1 (cold exit must call RemoveBucket for deleted dataset)", recStore.removeBucketCalls)
+	}
+	if recStore.ObjExist(t.Context(), "kb-deleted", "late-crop-1") {
+		t.Fatal("late-crop-1 survived cold exit after dataset deletion")
+	}
+	if recStore.BucketExists(t.Context(), "kb-deleted") {
+		t.Fatal("resurrected empty bucket kb-deleted survived cold exit after dataset deletion")
+	}
+}
+
+func TestExecute_NonClearingRerunFailurePreservesLiveESReferencedImageAndCleansNewOrphan(t *testing.T) {
+	t.Run("preserves deterministic key still referenced in ES while cleaning unreferenced new key", func(t *testing.T) {
+		cleanup := setupPipelineExecutorTestDB(t)
+		t.Cleanup(cleanup)
+
+		if err := dao.DB.Create(&entity.Knowledgebase{
+			ID: "kb-1", TenantID: "tenant-1", Name: "kb-1",
+			CreatedBy: "tenant-1", Permission: "me", EmbdID: "embd-1",
+		}).Error; err != nil {
+			t.Fatalf("seed knowledgebase: %v", err)
+		}
+		if err := dao.DB.Create(&entity.Document{
+			ID: "doc-1", KbID: "kb-1", ParserID: "naive", ParserConfig: entity.JSONMap{},
+			SourceType: "local", Type: "pdf", CreatedBy: "tenant-1", Suffix: ".pdf",
+		}).Error; err != nil {
+			t.Fatalf("seed document: %v", err)
+		}
+
+		store := storage.NewMemoryStorage()
+		// Previous completed parse left chunk-same-hash active in ES and MinIO.
+		if err := store.Put(t.Context(), "kb-1", "chunk-same-hash", []byte("v1-png")); err != nil {
+			t.Fatal(err)
+		}
+		factory := storage.GetStorageFactory()
+		prevStore := factory.GetStorage()
+		factory.SetStorage(store)
+		t.Cleanup(func() { factory.SetStorage(prevStore) })
+
+		eng := &recordingExecutorCleanupEngine{
+			liveChunks: []map[string]any{
+				{"id": "chunk-same-hash", "doc_id": "doc-1", "img_id": "kb-1-chunk-same-hash"},
+			},
+		}
+		svc, err := NewPipelineExecutor(makeTaskCtx(), "flow-1", 0, &ingestion.Deps{DB: dao.DB, Engine: eng})
+		if err != nil {
+			t.Fatalf("NewPipelineExecutor: %v", err)
+		}
+		svc = svc.
+			WithLoadDSLFunc(func(context.Context, string) (string, string, error) {
+				return `{"components":{}}`, "", nil
+			}).
+			WithRunPipelineFunc(func(ctx context.Context, _ string) (map[string]any, string, error) {
+				// Non-clearing rerun uploads deterministic key chunk-same-hash + a new chunk-new-orphan,
+				// then fails in the Embedding stage before reaching processOutput.
+				if _, uerr := component.DefaultImageUploader(ctx, "kb-1", "chunk-same-hash", []byte("v2-png")); uerr != nil {
+					return nil, "", uerr
+				}
+				if _, uerr := component.DefaultImageUploader(ctx, "kb-1", "chunk-new-orphan", []byte("orphan-png")); uerr != nil {
+					return nil, "", uerr
+				}
+				return nil, "", errors.New("embedding model request failed")
+			})
+
+		if _, err := svc.Execute(t.Context()); err == nil {
+			t.Fatal("expected Execute to return embedding failure")
+		}
+		if !store.ObjExist(t.Context(), "kb-1", "chunk-same-hash") {
+			t.Fatal("live ES-referenced image chunk-same-hash was deleted on non-clearing rerun failure")
+		}
+		if store.ObjExist(t.Context(), "kb-1", "chunk-new-orphan") {
+			t.Fatal("unreferenced new image chunk-new-orphan was not cleaned up")
+		}
+	})
+
+	t.Run("ES lookup failure conservatively skips image deletion to protect live index references", func(t *testing.T) {
+		cleanup := setupPipelineExecutorTestDB(t)
+		t.Cleanup(cleanup)
+
+		if err := dao.DB.Create(&entity.Knowledgebase{
+			ID: "kb-1", TenantID: "tenant-1", Name: "kb-1",
+			CreatedBy: "tenant-1", Permission: "me", EmbdID: "embd-1",
+		}).Error; err != nil {
+			t.Fatalf("seed knowledgebase: %v", err)
+		}
+		if err := dao.DB.Create(&entity.Document{
+			ID: "doc-1", KbID: "kb-1", ParserID: "naive", ParserConfig: entity.JSONMap{},
+			SourceType: "local", Type: "pdf", CreatedBy: "tenant-1", Suffix: ".pdf",
+		}).Error; err != nil {
+			t.Fatalf("seed document: %v", err)
+		}
+
+		store := storage.NewMemoryStorage()
+		factory := storage.GetStorageFactory()
+		prevStore := factory.GetStorage()
+		factory.SetStorage(store)
+		t.Cleanup(func() { factory.SetStorage(prevStore) })
+
+		eng := &recordingExecutorCleanupEngine{searchErr: errors.New("es cluster unreachable")}
+		svc, err := NewPipelineExecutor(makeTaskCtx(), "flow-1", 0, &ingestion.Deps{DB: dao.DB, Engine: eng})
+		if err != nil {
+			t.Fatalf("NewPipelineExecutor: %v", err)
+		}
+		svc = svc.
+			WithLoadDSLFunc(func(context.Context, string) (string, string, error) {
+				return `{"components":{}}`, "", nil
+			}).
+			WithRunPipelineFunc(func(ctx context.Context, _ string) (map[string]any, string, error) {
+				if _, uerr := component.DefaultImageUploader(ctx, "kb-1", "chunk-same-hash", []byte("png")); uerr != nil {
+					return nil, "", uerr
+				}
+				return nil, "", errors.New("embedding model request failed")
+			})
+
+		if _, err := svc.Execute(t.Context()); err == nil {
+			t.Fatal("expected Execute to return embedding failure")
+		}
+		if !store.ObjExist(t.Context(), "kb-1", "chunk-same-hash") {
+			t.Fatal("expected conservative skip when ES check fails so live indexed image is never broken")
+		}
+	})
 }

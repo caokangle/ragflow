@@ -128,6 +128,10 @@ type PipelineExecutor struct {
 	runPipelineFunc func(ctx context.Context, dsl string) (map[string]any, string, error)
 	purgeTaskState  func(ctx context.Context, taskID string) error
 	progressSink    pipelinepkg.ProgressSink
+
+	imgTracker           *component.UploadedImageTracker
+	chunksIndexed        bool
+	abortedImagesCleaned bool
 }
 
 func validateTaskContext(taskCtx *TaskContext) error {
@@ -355,7 +359,18 @@ func (s *PipelineExecutor) KB() *entity.Knowledgebase { return &s.taskCtx.KB }
 func (s *PipelineExecutor) Doc() *entity.Document     { return &s.taskCtx.Doc }
 func (s *PipelineExecutor) Tenant() *entity.Tenant    { return &s.taskCtx.Tenant }
 
-func (s *PipelineExecutor) Execute(ctx context.Context) (*PipelineResult, error) {
+func (s *PipelineExecutor) Execute(ctx context.Context) (_ *PipelineResult, execErr error) {
+	ctx, s.imgTracker = component.WithUploadedImageTracker(ctx)
+	s.chunksIndexed = false
+	s.abortedImagesCleaned = false
+	defer func() {
+		if execErr != nil && !s.chunksIndexed && !s.abortedImagesCleaned && (s.taskCtx == nil || !s.taskCtx.IsDebug()) {
+			if keys := s.allUploadedImageKeys(nil); len(keys) > 0 {
+				s.cleanupAbortedPipelineImages(ctx, keys, true)
+			}
+		}
+	}()
+
 	ctx = s.withProgressMessageReporter(ctx)
 	ctx, finishIOProgress := agentruntime.WithIOProgress(ctx)
 	defer finishIOProgress()
@@ -452,9 +467,7 @@ func (s *PipelineExecutor) processOutput(ctx context.Context, pipelineOutput map
 	if err := ctx.Err(); err != nil {
 		if s.isDocumentDeleted(ctx) {
 			chunks := indexdoc.NormalizeChunks(pipelineOutput)
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deletedDocCleanupTimeout)
-			component.CleanupUploadedChunkImages(cleanupCtx, s.taskCtx.Doc.KbID, uploadedChunkImageKeys(s.taskCtx.Doc.KbID, chunks))
-			cancel()
+			s.cleanupAbortedPipelineImages(ctx, uploadedChunkImageKeys(s.taskCtx.Doc.KbID, chunks), false)
 			s.purgeRunState(ctx)
 			return nil, ErrDocumentDeleted
 		}
@@ -508,9 +521,7 @@ func (s *PipelineExecutor) processOutput(ctx context.Context, pipelineOutput map
 	if s.deps.DB != nil {
 		persisted, err := dao.NewDocumentDAO().GetByID(ctx, s.deps.DB, s.taskCtx.Doc.ID)
 		if errors.Is(err, gorm.ErrRecordNotFound) || (err != nil && ctx.Err() != nil && s.isDocumentDeleted(ctx)) {
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deletedDocCleanupTimeout)
-			component.CleanupUploadedChunkImages(cleanupCtx, s.taskCtx.Doc.KbID, uploadedImageKeys)
-			cancel()
+			s.cleanupAbortedPipelineImages(ctx, uploadedImageKeys, false)
 			s.purgeRunState(ctx)
 			return nil, ErrDocumentDeleted
 		}
@@ -548,6 +559,7 @@ func (s *PipelineExecutor) processOutput(ctx context.Context, pipelineOutput map
 		}
 		return nil, fmt.Errorf("write chunks: %w", indexWriteErr)
 	}
+	s.chunksIndexed = true
 	if err := s.reconcileDocumentCompiledProducts(ctx, oldCompiledProductIDs, chunks); err != nil {
 		if s.isDocumentDeleted(ctx) {
 			s.cleanupDeletedDocumentAfterWrite(ctx, uploadedImageKeys)
@@ -630,7 +642,7 @@ func (s *PipelineExecutor) processOutput(ctx context.Context, pipelineOutput map
 		AutoMetadataEnabled:   autoMetaEnabled,
 		CompiledVariants:      eventVariants,
 		CompiledTaskTypes:     eventTaskTypes,
-		UploadedImageKeys:     uploadedImageKeys,
+		UploadedImageKeys:     s.allUploadedImageKeys(uploadedImageKeys),
 	}, nil
 }
 
@@ -673,6 +685,126 @@ func (s *PipelineExecutor) isDocumentDeleted(ctx context.Context) bool {
 	return errors.Is(err, gorm.ErrRecordNotFound)
 }
 
+func (s *PipelineExecutor) isDatasetDeleted(ctx context.Context) bool {
+	if s == nil || s.deps == nil || s.deps.DB == nil || s.taskCtx == nil {
+		return false
+	}
+	kbID := strings.TrimSpace(s.taskCtx.Doc.KbID)
+	if kbID == "" {
+		kbID = strings.TrimSpace(s.taskCtx.KB.ID)
+	}
+	if kbID == "" {
+		return false
+	}
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	var existingID string
+	err := s.deps.DB.WithContext(checkCtx).Model(&entity.Knowledgebase{}).
+		Select("id").Where("id = ?", kbID).Take(&existingID).Error
+	return errors.Is(err, gorm.ErrRecordNotFound)
+}
+
+func (s *PipelineExecutor) allUploadedImageKeys(extra []string) []string {
+	var tracked []string
+	if s != nil && s.imgTracker != nil {
+		tracked = s.imgTracker.Keys()
+	}
+	if len(extra) == 0 {
+		return tracked
+	}
+	if len(tracked) == 0 {
+		return extra
+	}
+	seen := make(map[string]struct{}, len(extra)+len(tracked))
+	out := make([]string, 0, len(extra)+len(tracked))
+	for _, list := range [][]string{extra, tracked} {
+		for _, k := range list {
+			k = strings.TrimSpace(k)
+			if k == "" {
+				continue
+			}
+			if _, dup := seen[k]; !dup {
+				seen[k] = struct{}{}
+				out = append(out, k)
+			}
+		}
+	}
+	return out
+}
+
+func (s *PipelineExecutor) excludeLiveIndexedImageKeys(ctx context.Context, kbID string, keys []string) ([]string, bool) {
+	if len(keys) == 0 || s == nil || s.deps == nil || s.deps.Engine == nil || s.taskCtx == nil {
+		return keys, true
+	}
+	docID := strings.TrimSpace(s.taskCtx.Doc.ID)
+	tenantID := strings.TrimSpace(s.taskCtx.Tenant.ID)
+	if docID == "" || tenantID == "" {
+		return keys, true
+	}
+	liveKeys := make(map[string]struct{})
+	err := engine.WalkRows(ctx, s.deps.Engine, &enginetypes.SearchRequest{
+		IndexNames:         []string{fmt.Sprintf("ragflow_%s", tenantID)},
+		KbIDs:              []string{kbID},
+		Limit:              1000,
+		SelectFields:       []string{"id", "img_id"},
+		Filter:             map[string]any{"doc_id": docID},
+		IncludeUnavailable: true,
+	}, func(page []map[string]any) error {
+		for _, k := range uploadedChunkImageKeys(kbID, page) {
+			liveKeys[k] = struct{}{}
+		}
+		return nil
+	})
+	if err != nil {
+		common.Warn("skip aborted chunk image cleanup: failed to inspect live indexed chunks",
+			zap.String("document_id", docID),
+			zap.String("dataset_id", kbID),
+			zap.Error(err))
+		return nil, false
+	}
+	if len(liveKeys) == 0 {
+		return keys, true
+	}
+	filtered := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if _, inUse := liveKeys[k]; !inUse {
+			filtered = append(filtered, k)
+		}
+	}
+	return filtered, true
+}
+
+func (s *PipelineExecutor) cleanupAbortedPipelineImages(ctx context.Context, extraKeys []string, preserveLiveIndexed bool) {
+	if s == nil || s.taskCtx == nil {
+		return
+	}
+	kbID := strings.TrimSpace(s.taskCtx.Doc.KbID)
+	if kbID == "" {
+		kbID = strings.TrimSpace(s.taskCtx.KB.ID)
+	}
+	if kbID == "" {
+		return
+	}
+	keys := s.allUploadedImageKeys(extraKeys)
+	s.abortedImagesCleaned = true
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deletedDocCleanupTimeout)
+	defer cancel()
+	datasetDeleted := s.isDatasetDeleted(cleanupCtx)
+	if !datasetDeleted {
+		if len(keys) == 0 {
+			return
+		}
+		if preserveLiveIndexed && !s.isDocumentDeleted(cleanupCtx) {
+			var ok bool
+			keys, ok = s.excludeLiveIndexedImageKeys(cleanupCtx, kbID, keys)
+			if !ok || len(keys) == 0 {
+				return
+			}
+		}
+	}
+	component.CleanupAbortedChunkImages(cleanupCtx, kbID, datasetDeleted, keys)
+}
+
 func (s *PipelineExecutor) cleanupDeletedDocumentAfterWrite(ctx context.Context, uploadedImageKeys []string) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deletedDocCleanupTimeout)
 	defer cancel()
@@ -709,7 +841,7 @@ func (s *PipelineExecutor) cleanupDeletedDocumentAfterWrite(ctx context.Context,
 				zap.Error(err))
 		}
 	}
-	component.CleanupUploadedChunkImages(cleanupCtx, s.taskCtx.Doc.KbID, uploadedImageKeys)
+	s.cleanupAbortedPipelineImages(cleanupCtx, uploadedImageKeys, false)
 }
 
 func (s *PipelineExecutor) purgeRunState(ctx context.Context) {

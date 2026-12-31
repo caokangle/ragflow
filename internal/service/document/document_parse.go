@@ -28,6 +28,7 @@ import (
 
 	"ragflow/internal/common"
 	"ragflow/internal/dao"
+	"ragflow/internal/engine"
 	enginetypes "ragflow/internal/engine/types"
 	"ragflow/internal/entity"
 	"ragflow/internal/ingestion/knowledge_compile"
@@ -795,8 +796,10 @@ func (s *DocumentService) CancelDocParse(ctx context.Context, doc *entity.Docume
 }
 
 // deleteDocumentChunkImages removes source chunk image objects in bounded
-// search batches. Repeating the operation is safe because deleting an absent
-// object is a no-op.
+// batches via engine.WalkRows (Elasticsearch scroll / RowWalker), streaming
+// cleanly past index.max_result_window (10,000) without mutating cluster
+// settings. Repeating the operation is safe because deleting an absent object
+// is a no-op.
 func (s *DocumentService) deleteDocumentChunkImages(ctx context.Context, indexName, datasetID, documentID string) error {
 	if s.docEngine == nil {
 		return nil
@@ -807,26 +810,17 @@ func (s *DocumentService) deleteDocumentChunkImages(ctx context.Context, indexNa
 	}
 
 	const pageSize = 1000
-	for offset := 0; ; offset += pageSize {
+	return engine.WalkRows(ctx, s.docEngine, &enginetypes.SearchRequest{
+		IndexNames:         []string{indexName},
+		KbIDs:              []string{datasetID},
+		Limit:              pageSize,
+		SelectFields:       []string{"id", "img_id", "compile_kwd"},
+		Filter:             map[string]interface{}{"doc_id": documentID},
+		IncludeUnavailable: true,
+	}, func(chunks []map[string]interface{}) error {
 		batchCtx, cancel := context.WithTimeout(ctx, cleanupBatchTimeout)
-		result, err := s.docEngine.Search(batchCtx, &enginetypes.SearchRequest{
-			IndexNames:         []string{indexName},
-			KbIDs:              []string{datasetID},
-			Offset:             offset,
-			Limit:              pageSize,
-			SelectFields:       []string{"id", "img_id", "compile_kwd"},
-			Filter:             map[string]interface{}{"doc_id": documentID},
-			IncludeUnavailable: true,
-		})
-		if err != nil {
-			cancel()
-			return err
-		}
-		if result == nil || len(result.Chunks) == 0 {
-			cancel()
-			return nil
-		}
-		for _, chunk := range result.Chunks {
+		defer cancel()
+		for _, chunk := range chunks {
 			if strings.TrimSpace(documentStoreString(chunk["compile_kwd"])) != "" {
 				continue
 			}
@@ -835,15 +829,11 @@ func (s *DocumentService) deleteDocumentChunkImages(ctx context.Context, indexNa
 				continue
 			}
 			if err := storageImpl.Remove(batchCtx, datasetID, imageKey); err != nil {
-				cancel()
 				return err
 			}
 		}
-		cancel()
-		if int64(offset+len(result.Chunks)) >= result.Total {
-			return nil
-		}
-	}
+		return nil
+	})
 }
 
 func chunkImageStorageKey(defaultBucket string, chunk map[string]interface{}) (string, bool) {

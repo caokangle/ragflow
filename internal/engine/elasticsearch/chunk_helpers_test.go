@@ -1490,3 +1490,123 @@ func TestChunkIDPrefixClausesLowercasesAndSkipsEmpty(t *testing.T) {
 		t.Fatalf("idPrefixClauses(empty) = %#v, want nil", none)
 	}
 }
+
+func TestDeleteChunksAndDeleteMetadata404IndexVsShardNotFound(t *testing.T) {
+	type step struct {
+		status int
+		body   string
+	}
+	cases := []struct {
+		name        string
+		steps       []step
+		wantErr     bool
+		wantDeleted int64
+	}{
+		{
+			name: "first call 404 shard_not_found_exception returns error",
+			steps: []step{
+				{
+					status: http.StatusNotFound,
+					body:   `{"error":{"root_cause":[{"type":"shard_not_found_exception","reason":"no such shard"}],"type":"shard_not_found_exception","reason":"no such shard"},"status":404}`,
+				},
+			},
+			wantErr:     true,
+			wantDeleted: 0,
+		},
+		{
+			name: "conflict retry 404 shard_not_found_exception returns error",
+			steps: []step{
+				{
+					status: http.StatusOK,
+					body:   `{"deleted":3,"version_conflicts":1,"timed_out":false,"failures":[]}`,
+				},
+				{
+					status: http.StatusNotFound,
+					body:   `{"error":{"root_cause":[{"type":"shard_not_found_exception","reason":"no such shard"}],"type":"shard_not_found_exception","reason":"no such shard"},"status":404}`,
+				},
+			},
+			wantErr:     true,
+			wantDeleted: 3,
+		},
+		{
+			name: "500 with nested shard_not_found_exception returns error",
+			steps: []step{
+				{
+					status: http.StatusInternalServerError,
+					body:   `{"error":{"root_cause":[{"type":"shard_not_found_exception","reason":"no such shard"}],"type":"search_phase_execution_exception","reason":"all shards failed"},"status":500}`,
+				},
+			},
+			wantErr:     true,
+			wantDeleted: 0,
+		},
+		{
+			name: "404 index_not_found_exception top-level with shard_not_found root_cause returns error",
+			steps: []step{
+				{
+					status: http.StatusNotFound,
+					body:   `{"error":{"root_cause":[{"type":"shard_not_found_exception","reason":"no such shard"}],"type":"index_not_found_exception","reason":"mixed"},"status":404}`,
+				},
+			},
+			wantErr:     true,
+			wantDeleted: 0,
+		},
+		{
+			name: "genuine 404 index_not_found_exception is idempotent nil",
+			steps: []step{
+				{
+					status: http.StatusNotFound,
+					body:   `{"error":{"root_cause":[{"type":"index_not_found_exception","reason":"no such index [ragflow_tenant]"}],"type":"index_not_found_exception","reason":"no such index [ragflow_tenant]"},"status":404}`,
+				},
+			},
+			wantErr:     false,
+			wantDeleted: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, op := range []string{"chunks", "metadata"} {
+				t.Run(op, func(t *testing.T) {
+					var callIdx atomic.Int32
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set("X-Elastic-Product", "Elasticsearch")
+						if r.Method == http.MethodHead {
+							w.WriteHeader(http.StatusOK)
+							return
+						}
+						idx := int(callIdx.Add(1)) - 1
+						if idx >= len(tc.steps) {
+							idx = len(tc.steps) - 1
+						}
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(tc.steps[idx].status)
+						_, _ = w.Write([]byte(tc.steps[idx].body))
+					}))
+					t.Cleanup(server.Close)
+
+					client, err := elasticsearch.NewClient(elasticsearch.Config{Addresses: []string{server.URL}})
+					if err != nil {
+						t.Fatalf("new elasticsearch client: %v", err)
+					}
+					eng := &Engine{client: client}
+
+					var deleted int64
+					if op == "chunks" {
+						deleted, err = eng.DeleteChunks(t.Context(), map[string]interface{}{"doc_id": "doc-1"}, "ragflow_tenant", "kb-1")
+					} else {
+						deleted, err = eng.DeleteMetadata(t.Context(), map[string]interface{}{"id": "doc-1", "kb_id": "kb-1"}, "tenant")
+					}
+					if tc.wantErr && err == nil {
+						t.Fatalf("%s: expected error for %s, got nil (deleted=%d)", op, tc.name, deleted)
+					}
+					if !tc.wantErr && err != nil {
+						t.Fatalf("%s: expected nil error for %s, got %v", op, tc.name, err)
+					}
+					if deleted != tc.wantDeleted {
+						t.Fatalf("%s: deleted = %d, want %d", op, deleted, tc.wantDeleted)
+					}
+				})
+			}
+		})
+	}
+}

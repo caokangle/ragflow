@@ -176,8 +176,8 @@ func (e *Engine) scrollOpen(ctx context.Context, indices []string, body []byte) 
 	if res.IsError() {
 		raw, _ := io.ReadAll(res.Body)
 		// A missing index holds no rows, and callers walk sets that may not have
-		// been created yet.
-		if res.StatusCode == http.StatusNotFound {
+		// been created yet; shard_not_found_exception or unrelated 404s must still fail.
+		if res.StatusCode == http.StatusNotFound && (len(bytes.TrimSpace(raw)) == 0 || isIndexNotFoundBody(raw)) {
 			return scrollPage{}, nil
 		}
 		return scrollPage{}, fmt.Errorf("elasticsearch scroll open: %s", strings.TrimSpace(string(raw)))

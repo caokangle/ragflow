@@ -1054,21 +1054,22 @@ func (e *Engine) DeleteChunks(ctx context.Context, condition map[string]interfac
 		res, err := req.Do(ctx, e.client)
 		if err != nil {
 			common.Error("Failed to execute delete by query", err)
-			if strings.Contains(err.Error(), "not_found") {
-				return totalDeleted, nil
-			}
 			return totalDeleted, fmt.Errorf("failed to execute delete by query: %w", err)
 		}
 
 		if res.IsError() {
 			errBody, _ := io.ReadAll(res.Body)
 			_ = res.Body.Close()
-			errStr := string(errBody)
-			if strings.Contains(errStr, "not_found") {
+			if res.StatusCode == http.StatusNotFound && isIndexNotFoundBody(errBody) {
 				return totalDeleted, nil
 			}
-			common.Sugar.Errorw("Elasticsearch delete by query returned error", "status", res.Status())
-			return totalDeleted, fmt.Errorf("elasticsearch delete by query returned error: %s", res.Status())
+			trimmedBody := strings.TrimSpace(string(errBody))
+			retErr := fmt.Errorf("elasticsearch delete by query returned error: %s", res.Status())
+			if trimmedBody != "" {
+				retErr = fmt.Errorf("elasticsearch delete by query returned error: %s: %s", res.Status(), trimmedBody)
+			}
+			common.Error("Elasticsearch delete by query returned error", retErr, zap.String("status", res.Status()), zap.String("body", trimmedBody))
+			return totalDeleted, retErr
 		}
 
 		var result map[string]interface{}
@@ -1115,6 +1116,30 @@ func (e *Engine) DeleteChunks(ctx context.Context, condition map[string]interfac
 
 	common.Info("Successfully deleted chunks", zap.String("index_name", fullIndexName), zap.Int64("deleted_count", totalDeleted))
 	return totalDeleted, nil
+}
+
+// isIndexNotFoundBody reports whether an Elasticsearch 404 error body represents
+// a genuine missing physical index (top-level error.type == "index_not_found_exception"
+// and no non-index_not_found_exception entry in error.root_cause), never hiding
+// shard_not_found_exception, route_not_found, or partial shard failures.
+func isIndexNotFoundBody(body []byte) bool {
+	var failure struct {
+		Error struct {
+			Type      string `json:"type"`
+			RootCause []struct {
+				Type string `json:"type"`
+			} `json:"root_cause"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &failure) != nil || failure.Error.Type != "index_not_found_exception" {
+		return false
+	}
+	for _, cause := range failure.Error.RootCause {
+		if cause.Type != "" && cause.Type != "index_not_found_exception" {
+			return false
+		}
+	}
+	return true
 }
 
 // SearchResponse Elasticsearch search response
@@ -1599,17 +1624,10 @@ func (e *Engine) searchOneIndex(ctx context.Context, indexName string, payload [
 		if readErr != nil {
 			return nil, 0, fmt.Errorf("read elasticsearch error response: %w", readErr)
 		}
-		if res.StatusCode == http.StatusNotFound {
-			var failure struct {
-				Error struct {
-					Type string `json:"type"`
-				} `json:"error"`
-			}
+		if res.StatusCode == http.StatusNotFound && isIndexNotFoundBody(bodyBytes) {
 			// A tenant without indexed documents has no physical index yet.
 			// Preserve that empty result without hiding unrelated 404 errors.
-			if json.Unmarshal(bodyBytes, &failure) == nil && failure.Error.Type == "index_not_found_exception" {
-				return nil, 0, nil
-			}
+			return nil, 0, nil
 		}
 		common.Warn("Elasticsearch error response", zap.String("index", indexName), zap.String("body", string(bodyBytes)))
 		return nil, 0, fmt.Errorf("elasticsearch error response: %s", string(bodyBytes))

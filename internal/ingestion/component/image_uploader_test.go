@@ -17,6 +17,8 @@
 package component
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 
 	"ragflow/internal/storage"
@@ -47,5 +49,68 @@ func TestCleanupUploadedChunkImagesRemovesKeysOnlyWhenBucketExists(t *testing.T)
 	}
 	if !store.ObjExist(t.Context(), "kb-live", "sibling") {
 		t.Fatal("sibling object must remain intact")
+	}
+}
+
+func TestUploadedImageTrackerAndCleanupAbortedChunkImages(t *testing.T) {
+	store := storage.NewMemoryStorage()
+	prev := SetStorageFactoryOverride
+	SetStorageFactoryOverride = func() storage.Storage { return store }
+	t.Cleanup(func() { SetStorageFactoryOverride = prev })
+
+	// Seed sibling document assets in kb-live before concurrent uploads.
+	if err := store.Put(t.Context(), "kb-live", "sibling-doc.pdf", []byte("pdf")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(t.Context(), "kb-live", "sibling-crop-1", []byte("png")); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, tracker := WithUploadedImageTracker(t.Context())
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		chunkID := fmt.Sprintf("aborted-crop-%d", i)
+		go func() {
+			defer wg.Done()
+			if _, err := DefaultImageUploader(ctx, "kb-live", chunkID, []byte("crop")); err != nil {
+				t.Errorf("DefaultImageUploader(%s): %v", chunkID, err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	keys := tracker.Keys()
+	if len(keys) != 16 {
+		t.Fatalf("tracked keys = %d, want 16", len(keys))
+	}
+
+	// Dataset still alive: remove only tracked keys, keep sibling assets & bucket.
+	CleanupAbortedChunkImages(t.Context(), "kb-live", false, keys)
+	for _, k := range keys {
+		if store.ObjExist(t.Context(), "kb-live", k) {
+			t.Fatalf("aborted key %s survived CleanupAbortedChunkImages(datasetDeleted=false)", k)
+		}
+	}
+	if !store.ObjExist(t.Context(), "kb-live", "sibling-doc.pdf") || !store.ObjExist(t.Context(), "kb-live", "sibling-crop-1") {
+		t.Fatal("sibling assets in kb-live were damaged")
+	}
+
+	// Dataset deleted: late DefaultImageUploader resurrects bucket kb-deleted,
+	// then CleanupAbortedChunkImages(..., datasetDeleted=true, ...) drops both
+	// the late object and the resurrected bucket.
+	ctxDel, delTracker := WithUploadedImageTracker(t.Context())
+	if _, err := DefaultImageUploader(ctxDel, "kb-deleted", "late-crop-1", []byte("crop")); err != nil {
+		t.Fatal(err)
+	}
+	if !store.BucketExists(t.Context(), "kb-deleted") {
+		t.Fatal("expected late Put to auto-create bucket kb-deleted")
+	}
+	CleanupAbortedChunkImages(t.Context(), "kb-deleted", true, delTracker.Keys())
+	if store.ObjExist(t.Context(), "kb-deleted", "late-crop-1") {
+		t.Fatal("late-crop-1 survived CleanupAbortedChunkImages(datasetDeleted=true)")
+	}
+	if store.BucketExists(t.Context(), "kb-deleted") {
+		t.Fatal("resurrected bucket kb-deleted survived CleanupAbortedChunkImages(datasetDeleted=true)")
 	}
 }

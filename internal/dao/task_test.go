@@ -49,7 +49,7 @@ func setupTaskTestDB(t *testing.T) *gorm.DB {
 	if err := db.AutoMigrate(&entity.Task{}); err != nil {
 		t.Fatalf("failed to migrate Task: %v", err)
 	}
-	if err := db.AutoMigrate(&entity.IngestionTask{}); err != nil {
+	if err := db.AutoMigrate(&entity.IngestionTask{}, &entity.IngestionTaskLog{}); err != nil {
 		t.Fatalf("failed to migrate IngestionTask: %v", err)
 	}
 

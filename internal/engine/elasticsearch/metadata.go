@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 
@@ -349,9 +350,18 @@ func (e *Engine) DeleteMetadata(ctx context.Context, condition map[string]interf
 		}
 
 		if res.IsError() {
+			errBody, _ := io.ReadAll(res.Body)
 			_ = res.Body.Close()
-			common.Sugar.Errorw("Elasticsearch delete by query returned error", "status", res.Status())
-			return totalDeleted, fmt.Errorf("elasticsearch delete by query returned error: %s", res.Status())
+			if res.StatusCode == http.StatusNotFound && isIndexNotFoundBody(errBody) {
+				return totalDeleted, nil
+			}
+			trimmedBody := strings.TrimSpace(string(errBody))
+			retErr := fmt.Errorf("elasticsearch delete by query returned error: %s", res.Status())
+			if trimmedBody != "" {
+				retErr = fmt.Errorf("elasticsearch delete by query returned error: %s: %s", res.Status(), trimmedBody)
+			}
+			common.Error("Elasticsearch delete by query returned error", retErr, zap.String("status", res.Status()), zap.String("body", trimmedBody))
+			return totalDeleted, retErr
 		}
 
 		var result map[string]interface{}

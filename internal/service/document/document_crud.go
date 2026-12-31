@@ -778,6 +778,13 @@ func purgeDocumentLogsAndLegacyTasksTx(tx *gorm.DB, docID string, capturedIngest
 			return fmt.Errorf("delete ingestion task logs for document %s: %w", docID, err)
 		}
 	}
+	for start := 0; start < len(remainingTaskIDs); start += documentLogDeleteBatchSize {
+		end := min(start+documentLogDeleteBatchSize, len(remainingTaskIDs))
+		if err := tx.Where("id IN ? AND status IN ?", remainingTaskIDs[start:end], []string{common.COMPLETED, common.STOPPED, common.FAILED}).
+			Delete(&entity.IngestionTask{}).Error; err != nil {
+			return fmt.Errorf("delete remaining terminal ingestion tasks for document %s: %w", docID, err)
+		}
+	}
 	for start := 0; start < len(pipelineLogIDs); start += documentLogDeleteBatchSize {
 		end := min(start+documentLogDeleteBatchSize, len(pipelineLogIDs))
 		if err := tx.Where("pipeline_log_id IN ?", pipelineLogIDs[start:end]).Delete(&entity.IngestionTaskLog{}).Error; err != nil {
