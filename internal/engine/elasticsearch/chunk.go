@@ -1038,58 +1038,83 @@ func (e *Engine) DeleteChunks(ctx context.Context, condition map[string]interfac
 		return 0, fmt.Errorf("failed to marshal delete body: %w", err)
 	}
 
-	// Execute delete by query with refresh=true
+	// Execute delete by query with refresh=true and conflicts=proceed. If
+	// concurrent updates cause version_conflicts > 0, retry at most once so
+	// skipped documents do not silently survive.
 	refreshTrue := true
-	req := esapi.DeleteByQueryRequest{
-		Index:     []string{fullIndexName},
-		Body:      bytes.NewReader(bodyBytes),
-		Conflicts: "proceed",
-		Refresh:   &refreshTrue,
-	}
-
-	res, err := req.Do(ctx, e.client)
-	if err != nil {
-		common.Error("Failed to execute delete by query", err)
-		if strings.Contains(err.Error(), "not_found") {
-			return 0, nil
+	totalDeleted := int64(0)
+	for attempt := 0; attempt < 2; attempt++ {
+		req := esapi.DeleteByQueryRequest{
+			Index:     []string{fullIndexName},
+			Body:      bytes.NewReader(bodyBytes),
+			Conflicts: "proceed",
+			Refresh:   &refreshTrue,
 		}
-		return 0, fmt.Errorf("failed to execute delete by query: %w", err)
-	}
-	defer res.Body.Close()
 
-	if res.IsError() {
-		bodyBytes, _ := io.ReadAll(res.Body)
-		errStr := string(bodyBytes)
-		if strings.Contains(errStr, "not_found") {
-			return 0, nil
+		res, err := req.Do(ctx, e.client)
+		if err != nil {
+			common.Error("Failed to execute delete by query", err)
+			if strings.Contains(err.Error(), "not_found") {
+				return totalDeleted, nil
+			}
+			return totalDeleted, fmt.Errorf("failed to execute delete by query: %w", err)
 		}
-		common.Sugar.Errorw("Elasticsearch delete by query returned error", "status", res.Status())
-		return 0, fmt.Errorf("elasticsearch delete by query returned error: %s", res.Status())
+
+		if res.IsError() {
+			errBody, _ := io.ReadAll(res.Body)
+			_ = res.Body.Close()
+			errStr := string(errBody)
+			if strings.Contains(errStr, "not_found") {
+				return totalDeleted, nil
+			}
+			common.Sugar.Errorw("Elasticsearch delete by query returned error", "status", res.Status())
+			return totalDeleted, fmt.Errorf("elasticsearch delete by query returned error: %s", res.Status())
+		}
+
+		var result map[string]interface{}
+		decodeErr := json.NewDecoder(res.Body).Decode(&result)
+		_ = res.Body.Close()
+		if decodeErr != nil {
+			common.Error("Failed to parse delete response", decodeErr)
+			return totalDeleted, fmt.Errorf("failed to parse delete response: %w", decodeErr)
+		}
+
+		if d, ok := result["deleted"].(float64); ok {
+			totalDeleted += int64(d)
+		}
+
+		// delete_by_query can answer 200 while only part of the work was done.
+		// Surface that so callers do not treat leftover chunks as deleted.
+		if timedOut, _ := result["timed_out"].(bool); timedOut {
+			return totalDeleted, fmt.Errorf("elasticsearch delete by query timed out after deleting %d chunks from %s", totalDeleted, fullIndexName)
+		}
+		if failures, ok := result["failures"].([]interface{}); ok && len(failures) > 0 {
+			return totalDeleted, fmt.Errorf("elasticsearch delete by query reported %d failures after deleting %d chunks from %s", len(failures), totalDeleted, fullIndexName)
+		}
+
+		versionConflicts := int64(0)
+		if vc, ok := result["version_conflicts"].(float64); ok {
+			versionConflicts = int64(vc)
+		}
+		if versionConflicts == 0 {
+			break
+		}
+		if attempt == 0 {
+			common.Warn("Elasticsearch delete by query encountered version conflicts; retrying once",
+				zap.String("index_name", fullIndexName),
+				zap.Int64("version_conflicts", versionConflicts),
+				zap.Int64("deleted_so_far", totalDeleted))
+			continue
+		}
+		common.Warn("Elasticsearch delete by query still had version conflicts after single retry",
+			zap.String("index_name", fullIndexName),
+			zap.Int64("version_conflicts", versionConflicts),
+			zap.Int64("deleted_count", totalDeleted))
+		return totalDeleted, fmt.Errorf("elasticsearch delete by query had %d version conflicts remaining after retry (deleted %d chunks from %s)", versionConflicts, totalDeleted, fullIndexName)
 	}
 
-	// Parse response
-	var result map[string]interface{}
-	if err := json.NewDecoder(res.Body).Decode(&result); err != nil {
-		common.Error("Failed to parse delete response", err)
-		return 0, fmt.Errorf("failed to parse delete response: %w", err)
-	}
-
-	deleted := int64(0)
-	if d, ok := result["deleted"].(float64); ok {
-		deleted = int64(d)
-	}
-
-	// delete_by_query can answer 200 while only part of the work was done.
-	// Surface that so callers do not treat leftover chunks as deleted.
-	if timedOut, _ := result["timed_out"].(bool); timedOut {
-		return deleted, fmt.Errorf("elasticsearch delete by query timed out after deleting %d chunks from %s", deleted, fullIndexName)
-	}
-	if failures, ok := result["failures"].([]interface{}); ok && len(failures) > 0 {
-		return deleted, fmt.Errorf("elasticsearch delete by query reported %d failures after deleting %d chunks from %s", len(failures), deleted, fullIndexName)
-	}
-
-	common.Info("Successfully deleted chunks", zap.String("index_name", fullIndexName), zap.Int64("deleted_count", deleted))
-	return deleted, nil
+	common.Info("Successfully deleted chunks", zap.String("index_name", fullIndexName), zap.Int64("deleted_count", totalDeleted))
+	return totalDeleted, nil
 }
 
 // SearchResponse Elasticsearch search response

@@ -649,18 +649,23 @@ func (s *DocumentService) deleteDocRecordWithCountersAndLogs(ctx context.Context
 			fileIDs = uniqueFileIDs(mappings)
 		}
 
+		// Delete (and X-lock) the document row before touching task/pipeline log
+		// tables so single-document delete follows the same document ->
+		// ingestion_task/pipeline_operation_log -> knowledgebase lock order as
+		// DeleteDatasetTx, preventing AB-BA deadlocks under concurrent dataset delete.
+		result := tx.Where("id = ?", doc.ID).Delete(&entity.Document{})
+		if result.Error != nil {
+			return fmt.Errorf("failed to delete document %s: %w", doc.ID, result.Error)
+		}
+		docDeleted := result.RowsAffected > 0
+
 		if purgeLogsAndTasks {
 			if err := purgeDocumentLogsAndLegacyTasksTx(tx, doc.ID, capturedIngestionTaskIDs); err != nil {
 				return err
 			}
 		}
 
-		result := tx.Where("id = ?", doc.ID).Delete(&entity.Document{})
-		if result.Error != nil {
-			return fmt.Errorf("failed to delete document %s: %w", doc.ID, result.Error)
-		}
-
-		if result.RowsAffected > 0 {
+		if docDeleted {
 			result = tx.Model(&entity.Knowledgebase{}).
 				Where("id = ?", kbID).
 				Updates(map[string]interface{}{

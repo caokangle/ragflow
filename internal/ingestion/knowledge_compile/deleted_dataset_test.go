@@ -1553,3 +1553,53 @@ func TestDatasetCompileLogSkipsInsertOrReviveWhenKnowledgebaseDeleted(t *testing
 	}
 	assertNoRunningDatasetLogs(t, db, "kb-already-gone")
 }
+
+func TestRecordDatasetCompileLogEventSkipsEventInsertWhenUpdateRowsAffectedZero(t *testing.T) {
+	db, s := newDeletedDatasetTestDB(t)
+	seedTestKnowledgebase(t, db, "kb-race", "tenant-1")
+
+	now := time.Now()
+	logID := datasetCompileLogID("tok-race", kccommon.TaskTypeWiki)
+	if err := db.Create(&entity.PipelineOperationLog{
+		ID:              logID,
+		DocumentID:      entity.DatasetLogDocumentID,
+		TenantID:        "tenant-1",
+		KbID:            "kb-race",
+		ParserID:        "knowledge_compile",
+		DocumentName:    kccommon.TaskTypeWiki,
+		DocumentType:    "dataset",
+		SourceFrom:      "knowledgebase",
+		ProcessBeginAt:  &now,
+		TaskType:        kccommon.TaskTypeWiki,
+		OperationStatus: common.RUNNING,
+	}).Error; err != nil {
+		t.Fatalf("seed pipeline log: %v", err)
+	}
+
+	// Simulate DeleteDatasetTx physically removing the pipeline_operation_log
+	// row right after First(&log) and knowledgebaseExists succeeded, so Updates
+	// observes RowsAffected == 0 without taking a KB FOR UPDATE lock.
+	cbName := "test_delete_plog_before_update"
+	if err := db.Callback().Update().Before("gorm:update").Register(cbName, func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "pipeline_operation_log" {
+			_ = tx.Session(&gorm.Session{NewDB: true}).Exec("DELETE FROM pipeline_operation_log WHERE id = ?", logID).Error
+		}
+	}); err != nil {
+		t.Fatalf("register callback: %v", err)
+	}
+	defer func() { _ = db.Callback().Update().Remove(cbName) }()
+
+	consumer := NewConsumer(s)
+	consumer.db = db
+	if err := consumer.recordDatasetCompileLogEvent(t.Context(), logID, 1, "DONE", dao.EventTypeTerminal, "completed"); err != nil {
+		t.Fatalf("recordDatasetCompileLogEvent: %v", err)
+	}
+
+	var eventCount int64
+	if err := db.Model(&entity.IngestionTaskLog{}).Count(&eventCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if eventCount != 0 {
+		t.Fatalf("expected 0 IngestionTaskLog rows when pipeline_operation_log update matched 0 rows, got %d", eventCount)
+	}
+}

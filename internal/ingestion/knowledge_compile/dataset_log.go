@@ -290,12 +290,16 @@ func (c *Consumer) recordDatasetCompileLogEvent(ctx context.Context, logID strin
 		if log.ProcessBeginAt != nil {
 			duration = max(0, time.Since(*log.ProcessBeginAt).Seconds())
 		}
-		if err := tx.WithContext(ctx).Model(&entity.PipelineOperationLog{}).Where("id = ?", logID).Updates(map[string]any{
+		res := tx.WithContext(ctx).Model(&entity.PipelineOperationLog{}).Where("id = ?", logID).Updates(map[string]any{
 			"progress":         progress,
 			"process_duration": duration,
 			"operation_status": operationStatus,
-		}).Error; err != nil {
-			return err
+		})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return nil
 		}
 		return createDatasetLogEvent(ctx, tx, logID, eventType, message)
 	})

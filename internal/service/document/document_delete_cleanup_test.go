@@ -24,6 +24,8 @@ import (
 	"sync"
 	"testing"
 
+	"gorm.io/gorm"
+
 	"ragflow/internal/common"
 	"ragflow/internal/engine/types"
 	"ragflow/internal/entity"
@@ -263,5 +265,69 @@ func TestDeleteDocumentFullToleratesNonFatalChunkImageRemovalError(t *testing.T)
 	}
 	if docCount != 0 {
 		t.Fatalf("document row survived: count=%d, want 0", docCount)
+	}
+}
+
+func TestDeleteDocumentFullDeletesDocumentRowBeforeLogTables(t *testing.T) {
+	db := setupServiceTestDB(t)
+	pushServiceDB(t, db)
+
+	insertTestKB(t, "kb-1", "tenant-1", 1, 10, 5)
+	insertTestDoc(t, "doc-1", "kb-1", 10, 5)
+
+	plogID := "plog-order-1"
+	run1 := 1
+	if err := db.Create(&entity.PipelineOperationLog{
+		ID: plogID, DocumentID: "doc-1", RunCount: &run1, TenantID: "tenant-1", KbID: "kb-1",
+		ParserID: "naive", DocumentName: "doc-1.pdf", DocumentSuffix: ".pdf", DocumentType: "pdf",
+		SourceFrom: "local", OperationStatus: "DONE",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&entity.IngestionTaskLog{
+		TaskID: plogID, PipelineLogID: &plogID, Checkpoint: entity.JSONMap{},
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&entity.Task{ID: "legacy-order-1", DocID: "doc-1"}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	var deleteOrder []string
+	cbName := "test_doc_delete_lock_order"
+	if err := db.Callback().Delete().Before("gorm:delete").Register(cbName, func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table != "" {
+			deleteOrder = append(deleteOrder, tx.Statement.Table)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Callback().Delete().Remove(cbName) }()
+
+	svc := testDocumentService(t)
+	svc.purgeTaskState = func(context.Context, string) error { return nil }
+
+	if err := svc.deleteDocumentFull(t.Context(), "doc-1"); err != nil {
+		t.Fatalf("deleteDocumentFull: %v", err)
+	}
+
+	indexOf := func(table string) int {
+		for i, name := range deleteOrder {
+			if name == table {
+				return i
+			}
+		}
+		return -1
+	}
+	docIdx := indexOf("document")
+	if docIdx < 0 {
+		t.Fatalf("document delete not recorded in %v", deleteOrder)
+	}
+	for _, afterTable := range []string{"ingestion_task_log", "pipeline_operation_log", "task"} {
+		idx := indexOf(afterTable)
+		if idx < 0 || docIdx >= idx {
+			t.Fatalf("expected document delete (idx=%d) strictly before %s (idx=%d), full order=%v",
+				docIdx, afterTable, idx, deleteOrder)
+		}
 	}
 }

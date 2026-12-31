@@ -25,7 +25,9 @@ import (
 
 	"gorm.io/gorm"
 
+	"ragflow/internal/entity"
 	taskpkg "ragflow/internal/ingestion/task"
+	"ragflow/internal/ingestion/testutil"
 	"ragflow/internal/storage"
 )
 
@@ -483,6 +485,127 @@ func TestDocStateUpdater_ApplyDocCountsNotFoundPurgesGhostChunksAndImages(t *tes
 		}
 		if store.BucketExists(t.Context(), "kb-deleted") {
 			t.Fatal("deleted dataset bucket kb-deleted must never be recreated")
+		}
+	})
+}
+
+type recordingGhostCleanupEngine struct {
+	events         []string
+	sawCanceledCtx bool
+}
+
+func (e *recordingGhostCleanupEngine) RefreshIndex(ctx context.Context, baseName, datasetID string) error {
+	if ctx.Err() != nil {
+		e.sawCanceledCtx = true
+	}
+	e.events = append(e.events, "refresh:"+baseName+"/"+datasetID)
+	return nil
+}
+
+func (e *recordingGhostCleanupEngine) DeleteChunks(ctx context.Context, condition map[string]interface{}, baseName, _ string) (int64, error) {
+	if ctx.Err() != nil {
+		e.sawCanceledCtx = true
+	}
+	docID, _ := condition["doc_id"].(string)
+	e.events = append(e.events, "delete_chunks:"+baseName+"/"+docID)
+	return 1, nil
+}
+
+func (e *recordingGhostCleanupEngine) DeleteMetadata(ctx context.Context, condition map[string]interface{}, tenantID string) (int64, error) {
+	if ctx.Err() != nil {
+		e.sawCanceledCtx = true
+	}
+	docID, _ := condition["id"].(string)
+	kbID, _ := condition["kb_id"].(string)
+	e.events = append(e.events, "delete_metadata:"+tenantID+"/"+kbID+"/"+docID)
+	return 1, nil
+}
+
+func TestDocStateUpdater_ContextCanceledWithDeletedDocRunsDetachedRefreshChunksMetadataAndImageCleanup(t *testing.T) {
+	t.Run("cancelled context with deleted document runs full detached ghost cleanup", func(t *testing.T) {
+		db := testutil.SetupTestDB(t)
+		store := storage.NewMemoryStorage()
+		if err := store.Put(t.Context(), "kb-1", "img-1", []byte("png")); err != nil {
+			t.Fatal(err)
+		}
+		factory := storage.GetStorageFactory()
+		prevStore := factory.GetStorage()
+		factory.SetStorage(store)
+		t.Cleanup(func() { factory.SetStorage(prevStore) })
+
+		eng := &recordingGhostCleanupEngine{}
+		svc := &stubDocStateSvc{applyErr: context.Canceled}
+		u := &docStateUpdater{docSvc: svc, db: db, engine: eng}
+
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		err := u.apply(canceledCtx, &taskpkg.PipelineResult{
+			DocID:             "doc-gone",
+			KbID:              "kb-1",
+			TenantID:          "tenant-1",
+			ChunkCount:        2,
+			TokenConsumption:  20,
+			UploadedImageKeys: []string{"img-1"},
+		})
+		if !errors.Is(err, taskpkg.ErrDocumentDeleted) {
+			t.Fatalf("apply err = %v, want ErrDocumentDeleted", err)
+		}
+		if eng.sawCanceledCtx {
+			t.Fatal("ghost cleanup engine calls inherited cancelled context instead of detached cleanupCtx")
+		}
+		wantEvents := []string{
+			"refresh:ragflow_tenant-1/kb-1",
+			"delete_chunks:ragflow_tenant-1/doc-gone",
+			"delete_metadata:tenant-1/kb-1/doc-gone",
+		}
+		if !reflect.DeepEqual(eng.events, wantEvents) {
+			t.Fatalf("cleanup call order = %v, want %v", eng.events, wantEvents)
+		}
+		if store.ObjExist(t.Context(), "kb-1", "img-1") {
+			t.Fatal("uploaded chunk image img-1 survived cancelled-ctx ghost cleanup")
+		}
+	})
+
+	t.Run("cancelled context when document still exists does not purge live data", func(t *testing.T) {
+		db := testutil.SetupTestDB(t)
+		docName := "live.pdf"
+		if err := db.Create(&entity.Document{
+			ID: "doc-live", KbID: "kb-1", ParserID: "naive", ParserConfig: entity.JSONMap{},
+			Name: &docName, Suffix: ".pdf", Type: "pdf",
+		}).Error; err != nil {
+			t.Fatal(err)
+		}
+
+		store := storage.NewMemoryStorage()
+		if err := store.Put(t.Context(), "kb-1", "img-live", []byte("png")); err != nil {
+			t.Fatal(err)
+		}
+		factory := storage.GetStorageFactory()
+		prevStore := factory.GetStorage()
+		factory.SetStorage(store)
+		t.Cleanup(func() { factory.SetStorage(prevStore) })
+
+		eng := &recordingGhostCleanupEngine{}
+		svc := &stubDocStateSvc{applyErr: context.Canceled}
+		u := &docStateUpdater{docSvc: svc, db: db, engine: eng}
+
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		_ = u.apply(canceledCtx, &taskpkg.PipelineResult{
+			DocID:             "doc-live",
+			KbID:              "kb-1",
+			TenantID:          "tenant-1",
+			ChunkCount:        1,
+			TokenConsumption:  10,
+			UploadedImageKeys: []string{"img-live"},
+		})
+		if len(eng.events) != 0 {
+			t.Fatalf("live document must not trigger ghost cleanup on cancel, got %v", eng.events)
+		}
+		if !store.ObjExist(t.Context(), "kb-1", "img-live") {
+			t.Fatal("live document chunk image must remain intact")
 		}
 	})
 }

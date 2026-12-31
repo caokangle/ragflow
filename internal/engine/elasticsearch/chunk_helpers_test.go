@@ -1231,6 +1231,102 @@ func TestDeleteChunksAndDeleteMetadataSetConflictsProceed(t *testing.T) {
 	}
 }
 
+func TestDeleteChunksAndDeleteMetadataRetryVersionConflictsAtMostOnce(t *testing.T) {
+	t.Run("resolved on single retry", func(t *testing.T) {
+		for _, op := range []string{"chunks", "metadata"} {
+			t.Run(op, func(t *testing.T) {
+				var deleteCalls atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("X-Elastic-Product", "Elasticsearch")
+					if r.Method == http.MethodHead {
+						w.WriteHeader(http.StatusOK)
+						return
+					}
+					body, readErr := io.ReadAll(r.Body)
+					if readErr != nil || len(strings.TrimSpace(string(body))) == 0 {
+						t.Errorf("empty or unreadable delete_by_query body on call: err=%v body=%q", readErr, string(body))
+					}
+					call := deleteCalls.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					if call == 1 {
+						_, _ = w.Write([]byte(`{"deleted":4,"version_conflicts":2,"timed_out":false,"failures":[]}`))
+						return
+					}
+					_, _ = w.Write([]byte(`{"deleted":2,"version_conflicts":0,"timed_out":false,"failures":[]}`))
+				}))
+				defer server.Close()
+
+				client, err := elasticsearch.NewClient(elasticsearch.Config{Addresses: []string{server.URL}})
+				if err != nil {
+					t.Fatalf("new elasticsearch client: %v", err)
+				}
+				eng := &Engine{client: client}
+
+				var deleted int64
+				if op == "chunks" {
+					deleted, err = eng.DeleteChunks(t.Context(), map[string]interface{}{"kb_id": "kb-1"}, "ragflow_tenant", "kb-1")
+				} else {
+					deleted, err = eng.DeleteMetadata(t.Context(), map[string]interface{}{"kb_id": "kb-1"}, "tenant")
+				}
+				if err != nil {
+					t.Fatalf("%s retry should succeed when second sweep clears conflicts: %v", op, err)
+				}
+				if got := deleteCalls.Load(); got != 2 {
+					t.Fatalf("%s delete_by_query calls = %d, want 2", op, got)
+				}
+				if deleted != 6 {
+					t.Fatalf("%s deleted = %d, want 6", op, deleted)
+				}
+			})
+		}
+	})
+
+	t.Run("persistent conflicts fail after bounded single retry", func(t *testing.T) {
+		for _, op := range []string{"chunks", "metadata"} {
+			t.Run(op, func(t *testing.T) {
+				var deleteCalls atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("X-Elastic-Product", "Elasticsearch")
+					if r.Method == http.MethodHead {
+						w.WriteHeader(http.StatusOK)
+						return
+					}
+					call := deleteCalls.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					if call == 1 {
+						_, _ = w.Write([]byte(`{"deleted":4,"version_conflicts":2,"timed_out":false,"failures":[]}`))
+						return
+					}
+					_, _ = w.Write([]byte(`{"deleted":1,"version_conflicts":1,"timed_out":false,"failures":[]}`))
+				}))
+				defer server.Close()
+
+				client, err := elasticsearch.NewClient(elasticsearch.Config{Addresses: []string{server.URL}})
+				if err != nil {
+					t.Fatalf("new elasticsearch client: %v", err)
+				}
+				eng := &Engine{client: client}
+
+				var deleted int64
+				if op == "chunks" {
+					deleted, err = eng.DeleteChunks(t.Context(), map[string]interface{}{"kb_id": "kb-1"}, "ragflow_tenant", "kb-1")
+				} else {
+					deleted, err = eng.DeleteMetadata(t.Context(), map[string]interface{}{"kb_id": "kb-1"}, "tenant")
+				}
+				if err == nil {
+					t.Fatalf("%s expected error when version_conflicts remain after single retry", op)
+				}
+				if got := deleteCalls.Load(); got != 2 {
+					t.Fatalf("%s delete_by_query calls = %d, want bounded 2 (at most 1 retry)", op, got)
+				}
+				if deleted != 5 {
+					t.Fatalf("%s deleted = %d, want 5", op, deleted)
+				}
+			})
+		}
+	})
+}
+
 func TestCloneFilterSnapshotIsolatesLaterShouldAppends(t *testing.T) {
 	boolMap := map[string]interface{}{
 		"must":   []interface{}{map[string]interface{}{"term": map[string]interface{}{"kb_id": "kb-1"}}},

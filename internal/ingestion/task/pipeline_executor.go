@@ -450,6 +450,14 @@ func (s *PipelineExecutor) processOutput(ctx context.Context, pipelineOutput map
 		return nil, nil
 	}
 	if err := ctx.Err(); err != nil {
+		if s.isDocumentDeleted(ctx) {
+			chunks := indexdoc.NormalizeChunks(pipelineOutput)
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deletedDocCleanupTimeout)
+			component.CleanupUploadedChunkImages(cleanupCtx, s.taskCtx.Doc.KbID, uploadedChunkImageKeys(s.taskCtx.Doc.KbID, chunks))
+			cancel()
+			s.purgeRunState(ctx)
+			return nil, ErrDocumentDeleted
+		}
 		return nil, err
 	}
 
@@ -499,7 +507,7 @@ func (s *PipelineExecutor) processOutput(ctx context.Context, pipelineOutput map
 	docStatus := s.taskCtx.Doc.Status
 	if s.deps.DB != nil {
 		persisted, err := dao.NewDocumentDAO().GetByID(ctx, s.deps.DB, s.taskCtx.Doc.ID)
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, gorm.ErrRecordNotFound) || (err != nil && ctx.Err() != nil && s.isDocumentDeleted(ctx)) {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deletedDocCleanupTimeout)
 			component.CleanupUploadedChunkImages(cleanupCtx, s.taskCtx.Doc.KbID, uploadedImageKeys)
 			cancel()
@@ -668,6 +676,15 @@ func (s *PipelineExecutor) isDocumentDeleted(ctx context.Context) bool {
 func (s *PipelineExecutor) cleanupDeletedDocumentAfterWrite(ctx context.Context, uploadedImageKeys []string) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deletedDocCleanupTimeout)
 	defer cancel()
+	if s.deps != nil && s.deps.Engine != nil && s.indexWriter != nil && s.indexWriter.baseName != "" && s.taskCtx.Doc.KbID != "" {
+		if refresher, ok := s.deps.Engine.(interface {
+			RefreshIndex(ctx context.Context, baseName, datasetID string) error
+		}); ok {
+			refreshCtx, refreshCancel := context.WithTimeout(cleanupCtx, 5*time.Second)
+			_ = refresher.RefreshIndex(refreshCtx, s.indexWriter.baseName, s.taskCtx.Doc.KbID)
+			refreshCancel()
+		}
+	}
 	if s.deleteChunksFunc != nil && s.taskCtx.Doc.ID != "" && s.taskCtx.Doc.KbID != "" {
 		if _, err := s.deleteChunksFunc(
 			cleanupCtx,
@@ -676,6 +693,17 @@ func (s *PipelineExecutor) cleanupDeletedDocumentAfterWrite(ctx context.Context,
 			s.taskCtx.Doc.KbID,
 		); err != nil {
 			common.Warn("failed to purge ghost chunks after concurrent document deletion",
+				zap.String("document_id", s.taskCtx.Doc.ID),
+				zap.String("dataset_id", s.taskCtx.Doc.KbID),
+				zap.Error(err))
+		}
+	}
+	if s.deps != nil && s.deps.Engine != nil && s.taskCtx != nil && s.taskCtx.Tenant.ID != "" && s.taskCtx.Doc.ID != "" && s.taskCtx.Doc.KbID != "" {
+		if _, err := s.deps.Engine.DeleteMetadata(cleanupCtx, map[string]interface{}{
+			"id":    s.taskCtx.Doc.ID,
+			"kb_id": s.taskCtx.Doc.KbID,
+		}, s.taskCtx.Tenant.ID); err != nil {
+			common.Warn("failed to purge ghost metadata after concurrent document deletion",
 				zap.String("document_id", s.taskCtx.Doc.ID),
 				zap.String("dataset_id", s.taskCtx.Doc.KbID),
 				zap.Error(err))

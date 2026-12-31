@@ -330,50 +330,74 @@ func (e *Engine) DeleteMetadata(ctx context.Context, condition map[string]interf
 		return 0, fmt.Errorf("failed to marshal delete body: %w", err)
 	}
 
-	// Execute delete by query. Refresh so follow-up reads/writes do not see
-	// the stale pre-delete state (mirrors Python's refresh semantics).
-	req := esapi.DeleteByQueryRequest{
-		Index:     []string{indexName},
-		Body:      bytes.NewReader(bodyBytes),
-		Conflicts: "proceed",
-		Refresh:   func(b bool) *bool { return &b }(true),
+	// Execute delete by query with refresh=true and conflicts=proceed. Retry at
+	// most once when version_conflicts > 0 so skipped metadata rows do not leak.
+	refreshTrue := true
+	totalDeleted := int64(0)
+	for attempt := 0; attempt < 2; attempt++ {
+		req := esapi.DeleteByQueryRequest{
+			Index:     []string{indexName},
+			Body:      bytes.NewReader(bodyBytes),
+			Conflicts: "proceed",
+			Refresh:   &refreshTrue,
+		}
+
+		res, err := req.Do(ctx, e.client)
+		if err != nil {
+			common.Error("Failed to execute delete by query", err)
+			return totalDeleted, fmt.Errorf("failed to execute delete by query: %w", err)
+		}
+
+		if res.IsError() {
+			_ = res.Body.Close()
+			common.Sugar.Errorw("Elasticsearch delete by query returned error", "status", res.Status())
+			return totalDeleted, fmt.Errorf("elasticsearch delete by query returned error: %s", res.Status())
+		}
+
+		var result map[string]interface{}
+		decodeErr := json.NewDecoder(res.Body).Decode(&result)
+		_ = res.Body.Close()
+		if decodeErr != nil {
+			common.Error("Failed to parse delete response", decodeErr)
+			return totalDeleted, fmt.Errorf("failed to parse delete response: %w", decodeErr)
+		}
+
+		if d, ok := result["deleted"].(float64); ok {
+			totalDeleted += int64(d)
+		}
+
+		// delete_by_query can answer 200 while only part of the work was done.
+		// Surface that so callers do not treat leftover metadata as deleted.
+		if timedOut, _ := result["timed_out"].(bool); timedOut {
+			return totalDeleted, fmt.Errorf("elasticsearch delete metadata by query timed out after deleting %d metadata documents from %s", totalDeleted, indexName)
+		}
+		if failures, ok := result["failures"].([]interface{}); ok && len(failures) > 0 {
+			return totalDeleted, fmt.Errorf("elasticsearch delete metadata by query reported %d failures after deleting %d metadata documents from %s", len(failures), totalDeleted, indexName)
+		}
+
+		versionConflicts := int64(0)
+		if vc, ok := result["version_conflicts"].(float64); ok {
+			versionConflicts = int64(vc)
+		}
+		if versionConflicts == 0 {
+			break
+		}
+		if attempt == 0 {
+			common.Warn("Elasticsearch delete metadata by query encountered version conflicts; retrying once",
+				zap.String("index_name", indexName),
+				zap.Int64("version_conflicts", versionConflicts),
+				zap.Int64("deleted_so_far", totalDeleted))
+			continue
+		}
+		common.Warn("Elasticsearch delete metadata by query still had version conflicts after single retry",
+			zap.String("index_name", indexName),
+			zap.Int64("version_conflicts", versionConflicts),
+			zap.Int64("deleted_count", totalDeleted))
+		return totalDeleted, fmt.Errorf("elasticsearch delete metadata by query had %d version conflicts remaining after retry (deleted %d metadata documents from %s)", versionConflicts, totalDeleted, indexName)
 	}
 
-	res, err := req.Do(ctx, e.client)
-	if err != nil {
-		common.Error("Failed to execute delete by query", err)
-		return 0, fmt.Errorf("failed to execute delete by query: %w", err)
-	}
-	defer res.Body.Close()
-
-	if res.IsError() {
-		common.Sugar.Errorw("Elasticsearch delete by query returned error", "status", res.Status())
-		return 0, fmt.Errorf("elasticsearch delete by query returned error: %s", res.Status())
-	}
-
-	// Parse response
-	var result map[string]interface{}
-	if err := json.NewDecoder(res.Body).Decode(&result); err != nil {
-		common.Error("Failed to parse delete response", err)
-		return 0, fmt.Errorf("failed to parse delete response: %w", err)
-	}
-
-	deleted := int64(0)
-	if d, ok := result["deleted"].(float64); ok {
-		deleted = int64(d)
-	}
-
-	// delete_by_query can answer 200 while only part of the work was done.
-	// Surface that so callers do not treat leftover metadata as deleted.
-	if timedOut, _ := result["timed_out"].(bool); timedOut {
-		return deleted, fmt.Errorf("elasticsearch delete metadata by query timed out after deleting %d metadata documents from %s", deleted, indexName)
-	}
-	if failures, ok := result["failures"].([]interface{}); ok && len(failures) > 0 {
-		return deleted, fmt.Errorf("elasticsearch delete metadata by query reported %d failures after deleting %d metadata documents from %s", len(failures), deleted, indexName)
-	}
-
-	common.Info("ElasticsearchConnection.DeleteMetadata completes", zap.String("index_name", indexName), zap.Int64("deleted_count", deleted))
-	return deleted, nil
+	common.Info("ElasticsearchConnection.DeleteMetadata completes", zap.String("index_name", indexName), zap.Int64("deleted_count", totalDeleted))
+	return totalDeleted, nil
 }
 
 // DeleteMetadataKeys deletes specific metadata keys from a document's meta_fields.

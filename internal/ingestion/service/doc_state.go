@@ -26,6 +26,7 @@ import (
 	"gorm.io/gorm"
 
 	"ragflow/internal/common"
+	"ragflow/internal/dao"
 	"ragflow/internal/entity"
 	"ragflow/internal/ingestion/component"
 	taskpkg "ragflow/internal/ingestion/task"
@@ -102,7 +103,14 @@ func (u *docStateUpdater) apply(ctx context.Context, r *taskpkg.PipelineResult) 
 		}
 	}
 	if err := u.docSvc.ApplyDocCounts(ctx, r.DocID, r.KbID, r.ChunkCount, r.TokenConsumption, r.Duration); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		docDeleted := errors.Is(err, gorm.ErrRecordNotFound)
+		if !docDeleted && ctx.Err() != nil && u.db != nil && r.DocID != "" {
+			checkCtx, cancelCheck := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_, checkErr := dao.NewDocumentDAO().GetByID(checkCtx, u.db, r.DocID)
+			cancelCheck()
+			docDeleted = errors.Is(checkErr, gorm.ErrRecordNotFound)
+		}
+		if docDeleted {
 			u.purgeDeletedDocumentArtifacts(ctx, r)
 			return taskpkg.ErrDocumentDeleted
 		}
@@ -120,7 +128,10 @@ func (u *docStateUpdater) apply(ctx context.Context, r *taskpkg.PipelineResult) 
 	return nil
 }
 
-const deletedDocPostWriteCleanupTimeout = 15 * time.Second
+const (
+	deletedDocPostWriteCleanupTimeout = 15 * time.Second
+	deletedDocCleanupRefreshTimeout   = 5 * time.Second
+)
 
 func (u *docStateUpdater) purgeDeletedDocumentArtifacts(ctx context.Context, r *taskpkg.PipelineResult) {
 	if r == nil {
@@ -130,6 +141,13 @@ func (u *docStateUpdater) purgeDeletedDocumentArtifacts(ctx context.Context, r *
 	defer cancel()
 	if u.engine != nil && r.TenantID != "" && r.DocID != "" && r.KbID != "" {
 		indexName := fmt.Sprintf("ragflow_%s", r.TenantID)
+		if refresher, ok := u.engine.(interface {
+			RefreshIndex(ctx context.Context, baseName, datasetID string) error
+		}); ok {
+			refreshCtx, refreshCancel := context.WithTimeout(cleanupCtx, deletedDocCleanupRefreshTimeout)
+			_ = refresher.RefreshIndex(refreshCtx, indexName, r.KbID)
+			refreshCancel()
+		}
 		if _, err := u.engine.DeleteChunks(cleanupCtx, map[string]interface{}{
 			"doc_id": r.DocID,
 		}, indexName, r.KbID); err != nil {
@@ -137,6 +155,19 @@ func (u *docStateUpdater) purgeDeletedDocumentArtifacts(ctx context.Context, r *
 				zap.String("document_id", r.DocID),
 				zap.String("dataset_id", r.KbID),
 				zap.Error(err))
+		}
+		if metaDeleter, ok := u.engine.(interface {
+			DeleteMetadata(ctx context.Context, condition map[string]interface{}, tenantID string) (int64, error)
+		}); ok {
+			if _, err := metaDeleter.DeleteMetadata(cleanupCtx, map[string]interface{}{
+				"id":    r.DocID,
+				"kb_id": r.KbID,
+			}, r.TenantID); err != nil {
+				common.Warn("Ingestion: failed to purge ghost metadata for concurrently deleted document",
+					zap.String("document_id", r.DocID),
+					zap.String("dataset_id", r.KbID),
+					zap.Error(err))
+			}
 		}
 	}
 	component.CleanupUploadedChunkImages(cleanupCtx, r.KbID, r.UploadedImageKeys)
