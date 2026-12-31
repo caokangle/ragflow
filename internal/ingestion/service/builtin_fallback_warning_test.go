@@ -58,7 +58,7 @@ func builtinFallbackWarnings(logs *observer.ObservedLogs) []string {
 func TestDefaultRunDocumentTask_WarnsWhenDatasetPipelineNotSelected(t *testing.T) {
 	db := testutil.SetupTestDB(t)
 	cleanup := testutil.ReplaceDBForTest(t, db)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	_, kbID, docID, taskID := testutil.SeedTestData(t, db,
 		testutil.WithTenantID("tenant-1"),
@@ -99,7 +99,7 @@ func TestDefaultRunDocumentTask_WarnsWhenDatasetPipelineNotSelected(t *testing.T
 func TestDefaultRunDocumentTask_NoWarnWhenDocSelectsPipeline(t *testing.T) {
 	db := testutil.SetupTestDB(t)
 	cleanup := testutil.ReplaceDBForTest(t, db)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	_, kbID, docID, taskID := testutil.SeedTestData(t, db,
 		testutil.WithPipelineID("flow-1"),
@@ -134,7 +134,7 @@ func TestDefaultRunDocumentTask_NoWarnWhenDocSelectsPipeline(t *testing.T) {
 func TestDefaultRunDocumentTask_NoWarnWhenDatasetHasNoPipeline(t *testing.T) {
 	db := testutil.SetupTestDB(t)
 	cleanup := testutil.ReplaceDBForTest(t, db)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	_, kbID, docID, taskID := testutil.SeedTestData(t, db,
 		testutil.WithTenantID("tenant-1"),

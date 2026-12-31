@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -124,7 +125,7 @@ func TestStop_ClosesShutdownCh(t *testing.T) {
 func TestStop_TimesOutWhenWorkerStuck(t *testing.T) {
 	db := testutil.SetupTestDB(t)
 	cleanup := testutil.ReplaceDBForTest(t, db)
-	defer cleanup()
+	t.Cleanup(cleanup)
 	_, _, _, taskID := testutil.SeedTestData(t, db, testutil.WithPipelineID("flow-1"))
 
 	const concurrency int32 = 1
@@ -134,6 +135,15 @@ func TestStop_TimesOutWhenWorkerStuck(t *testing.T) {
 	// runDocumentTask blocks on release and ignores ctx, simulating a
 	// non-cancellable native parse. started signals the worker is inside it.
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWorker := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	t.Cleanup(func() {
+		releaseWorker()
+		ingestor.dispatchCancel()
+		ingestor.workerWg.Wait()
+	})
 	started := make(chan struct{})
 	ingestor.runDocumentTask = func(ctx context.Context, _ *entity.IngestionTask) error {
 		close(started)
@@ -173,7 +183,7 @@ func TestStop_TimesOutWhenWorkerStuck(t *testing.T) {
 	}
 
 	// Release the stuck worker so it finishes and the test goroutine stays clean.
-	close(release)
+	releaseWorker()
 	ingestor.workerWg.Wait()
 }
 
@@ -185,7 +195,7 @@ func TestStop_TimesOutWhenWorkerStuck(t *testing.T) {
 func TestStopDeadlineStopsStuckWorkerHeartbeat(t *testing.T) {
 	db := testutil.SetupTestDB(t)
 	cleanup := testutil.ReplaceDBForTest(t, db)
-	defer cleanup()
+	t.Cleanup(cleanup)
 	_, _, _, taskID := testutil.SeedTestData(t, db, testutil.WithPipelineID("flow-1"))
 
 	ingestor := newUnitIngestor("test-stuck-heartbeat", 1)
@@ -193,6 +203,15 @@ func TestStopDeadlineStopsStuckWorkerHeartbeat(t *testing.T) {
 	ingestor.startWorkerPool()
 
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWorker := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	t.Cleanup(func() {
+		releaseWorker()
+		ingestor.dispatchCancel()
+		ingestor.workerWg.Wait()
+	})
 	started := make(chan struct{})
 	ingestor.runDocumentTask = func(context.Context, *entity.IngestionTask) error {
 		close(started)
@@ -227,7 +246,7 @@ func TestStopDeadlineStopsStuckWorkerHeartbeat(t *testing.T) {
 		t.Fatalf("heartbeat renewals after Stop deadline = %d, want none", got-pulsesAtStop)
 	}
 
-	close(release)
+	releaseWorker()
 	ingestor.workerWg.Wait()
 	// An abandoned lease must be Nacked so the broker redelivers promptly
 	// instead of idling until AckWait expires. It must never be acked: the
@@ -246,6 +265,15 @@ func TestStopDeadlineLeavesStuckMemoryHandleUnsettled(t *testing.T) {
 	ingestor.startWorkerPool()
 
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWorker := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	t.Cleanup(func() {
+		releaseWorker()
+		ingestor.dispatchCancel()
+		ingestor.workerWg.Wait()
+	})
 	started := make(chan struct{})
 	ingestor.runMemoryTask = func(context.Context, string, string) (servicepkg.MemoryTaskDisposition, error) {
 		close(started)
@@ -269,7 +297,7 @@ func TestStopDeadlineLeavesStuckMemoryHandleUnsettled(t *testing.T) {
 	ingestor.Stop(stopCtx)
 	cancel()
 
-	close(release)
+	releaseWorker()
 	ingestor.workerWg.Wait()
 	if handle.acks.Load() != 0 || handle.nacks.Load() != 0 {
 		t.Fatalf("timed-out memory handle settlement = %d Ack / %d Nack, want none", handle.acks.Load(), handle.nacks.Load())
@@ -323,7 +351,7 @@ func TestStartNilEngine(t *testing.T) {
 	t.Cleanup(func() { engine.SetMessageQueueEngine(previousEngine) })
 
 	ingestor := newUnitIngestor("test-nil-engine", 1)
-	defer ingestor.Stop(context.Background())
+	t.Cleanup(func() { ingestor.Stop(context.Background()) })
 
 	err := ingestor.Start()
 	if err == nil || !strings.Contains(err.Error(), "not initialized") {
@@ -440,7 +468,7 @@ func TestStart_FullPathReturnsAndStartsWorkers(t *testing.T) {
 func TestStartSchedulesCreatedTasks(t *testing.T) {
 	db := testutil.SetupTestDB(t)
 	cleanup := testutil.ReplaceDBForTest(t, db)
-	defer cleanup()
+	t.Cleanup(cleanup)
 	if err := db.AutoMigrate(&entity.PipelineOperationLog{}); err != nil {
 		t.Fatalf("migrate pipeline operation log: %v", err)
 	}
@@ -484,7 +512,7 @@ func TestStartSchedulesCreatedTasks(t *testing.T) {
 func TestMemoryTaskReconcilerRunsAtStartupAndStopsWithIngestor(t *testing.T) {
 	db := testutil.SetupTestDB(t)
 	cleanup := testutil.ReplaceDBForTest(t, db)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	ingestor := newUnitIngestor("test-memory-reconciler", 1)
 	ingestor.memorySvc = &servicepkg.MemoryMessageService{}
@@ -495,6 +523,10 @@ func TestMemoryTaskReconcilerRunsAtStartupAndStopsWithIngestor(t *testing.T) {
 		return nil
 	}
 	ingestor.startMemoryTaskReconciler()
+	t.Cleanup(func() {
+		ingestor.cancel()
+		ingestor.memoryReconcileWg.Wait()
+	})
 
 	select {
 	case <-called:

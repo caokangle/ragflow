@@ -142,7 +142,7 @@ func TestHandleAndExecute_EmptySubjectPreservesRootContext(t *testing.T) {
 func TestHandleAndExecute_TerminalEventCarriesMessageSubject(t *testing.T) {
 	db := testutil.SetupTestDB(t)
 	cleanup := testutil.ReplaceDBForTest(t, db)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	_, _, _, taskID := testutil.SeedTestData(t, db)
 	if err := db.Model(&entity.IngestionTask{}).Where("id = ?", taskID).Updates(map[string]interface{}{
@@ -190,7 +190,7 @@ func TestHandleAndExecute_TerminalEventCarriesMessageSubject(t *testing.T) {
 func TestHandleAndExecute_CancelPathEventCarriesMessageSubject(t *testing.T) {
 	db := testutil.SetupTestDB(t)
 	cleanup := testutil.ReplaceDBForTest(t, db)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	_, _, _, taskID := testutil.SeedTestData(t, db)
 	if err := db.Model(&entity.IngestionTask{}).Where("id = ?", taskID).

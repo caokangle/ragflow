@@ -92,7 +92,7 @@ func removeStoreDir(t *testing.T, dir string) {
 func TestIntegration_MultiInstanceSharedConsumerNoOverExecution(t *testing.T) {
 	db := testutil.SetupTestDB(t)
 	cleanup := testutil.ReplaceDBForTest(t, db)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	host, port := setupRealNatsCluster(t)
 
@@ -212,7 +212,7 @@ func TestIntegration_MultiInstanceSharedConsumerNoOverExecution(t *testing.T) {
 func TestIntegration_SlowTaskHeartbeatPreventsPrematureRedelivery(t *testing.T) {
 	db := testutil.SetupTestDB(t)
 	cleanup := testutil.ReplaceDBForTest(t, db)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	host, port := setupRealNatsCluster(t)
 	mq := natsengine.NewNatsEngine(host, port)
@@ -467,7 +467,7 @@ func TestIntegration_ShutdownRedeliveryRecovery(t *testing.T) {
 	if err := ingestor2.Start(); err != nil {
 		t.Fatalf("ingestor2.Start: %v", err)
 	}
-	defer ingestor2.Stop(context.Background())
+	t.Cleanup(func() { ingestor2.Stop(context.Background()) })
 
 	// Wait for taskB to be redelivered and completed by ingestor2
 	deadlineB := time.Now().Add(12 * time.Second)

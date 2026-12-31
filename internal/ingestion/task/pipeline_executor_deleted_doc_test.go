@@ -61,7 +61,7 @@ func (e *recordingExecutorCleanupEngine) DeleteMetadata(ctx context.Context, con
 func TestProcessOutput_DeletedDocumentSkipsIndexWriteAndCleansImagesWithoutRecreatingBucket(t *testing.T) {
 	t.Run("document deleted while kb bucket still exists", func(t *testing.T) {
 		cleanup := setupPipelineExecutorTestDB(t)
-		defer cleanup()
+		t.Cleanup(cleanup)
 
 		store := storage.NewMemoryStorage()
 		if err := store.Put(t.Context(), "kb-1", "img-a", []byte("crop-a")); err != nil {
@@ -115,7 +115,7 @@ func TestProcessOutput_DeletedDocumentSkipsIndexWriteAndCleansImagesWithoutRecre
 
 	t.Run("dataset deleted and kb bucket already removed never recreates bucket", func(t *testing.T) {
 		cleanup := setupPipelineExecutorTestDB(t)
-		defer cleanup()
+		t.Cleanup(cleanup)
 
 		store := storage.NewMemoryStorage()
 		factory := storage.GetStorageFactory()
@@ -153,7 +153,7 @@ func TestProcessOutput_DeletedDocumentSkipsIndexWriteAndCleansImagesWithoutRecre
 
 func TestProcessOutput_ConcurrentDeleteMidWriteRunsDocIDDeleteFallback(t *testing.T) {
 	cleanup := setupPipelineExecutorTestDB(t)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	if err := dao.DB.Create(&entity.Document{
 		ID:           "doc-1",

@@ -197,7 +197,7 @@ func TestExecuteTask_AcksMessageOnContextCancel(t *testing.T) {
 func TestExecuteTask_HeartbeatsInProgressDuringLongTask(t *testing.T) {
 	db := testutil.SetupTestDB(t)
 	cleanup := testutil.ReplaceDBForTest(t, db)
-	defer cleanup()
+	t.Cleanup(cleanup)
 
 	_, _, docID, taskID := testutil.SeedTestData(t, db,
 		testutil.WithPipelineID("flow-1"),
@@ -210,6 +210,10 @@ func TestExecuteTask_HeartbeatsInProgressDuringLongTask(t *testing.T) {
 
 	started := make(chan struct{})
 	proceed := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseTask := func() {
+		releaseOnce.Do(func() { close(proceed) })
+	}
 	ingestor.runDocumentTask = func(ctx context.Context, _ *entity.IngestionTask) error {
 		close(started) // heartbeat goroutine is running by now
 		<-proceed      // simulate a long task
@@ -217,7 +221,15 @@ func TestExecuteTask_HeartbeatsInProgressDuringLongTask(t *testing.T) {
 	}
 
 	handle := &fakeTaskHandle{}
-	go ingestor.executeTask(ctx, newAckTaskCtx(t.Context(), taskID, docID, handle))
+	execDone := make(chan struct{})
+	go func() {
+		defer close(execDone)
+		ingestor.executeTask(ctx, newAckTaskCtx(t.Context(), taskID, docID, handle))
+	}()
+	t.Cleanup(func() {
+		releaseTask()
+		<-execDone
+	})
 
 	<-started
 
@@ -232,12 +244,13 @@ func TestExecuteTask_HeartbeatsInProgressDuringLongTask(t *testing.T) {
 		t.Fatal("expected InProgress heartbeats while runDocumentTask was blocked, got 0")
 	}
 
-	close(proceed) // release the long task — only after confirming heartbeats
+	releaseTask() // release the long task — only after confirming heartbeats
 
-	// Poll for Ack completion (executeTask must finish MarkCompleted + Ack).
-	deadline := time.Now().Add(2 * time.Second)
-	for handle.acks.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	// Wait for executeTask (including post-Ack pollCancel/heartbeat teardown) to return.
+	select {
+	case <-execDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for executeTask to finish after release")
 	}
 	if handle.acks.Load() != 1 {
 		t.Fatalf("expected 1 Ack on completion after heartbeat, got acks=%d nacks=%d inProgress=%d",
