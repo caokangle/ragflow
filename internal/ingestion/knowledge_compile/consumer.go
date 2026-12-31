@@ -382,8 +382,8 @@ const (
 )
 
 func (c *Consumer) finalizeDeletedDatasetLog(ctx context.Context, datasetID, token string, taskTypes []string) {
-	if err := c.finishDatasetCompileLog(context.WithoutCancel(ctx), token, taskTypes, common.STOPPED, "Knowledge compilation stopped because dataset was deleted", -1); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		common.Warn("knowledge_compile: failed to finalize deleted dataset ingestion log",
+	if err := c.purgeDeletedDatasetCompileLog(context.WithoutCancel(ctx), token, taskTypes); err != nil {
+		common.Warn("knowledge_compile: failed to purge deleted dataset ingestion log",
 			zap.String("dataset_id", datasetID), zap.Error(err))
 	}
 }

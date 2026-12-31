@@ -485,3 +485,147 @@ func TestCleanupDatasetExternalDetachesFromRequestContext(t *testing.T) {
 		t.Fatalf("cleanup skipped engine deletes on a canceled context: liveChunkCalls=%d liveMetaCalls=%d", eng.liveChunkCalls, eng.liveMetaCalls)
 	}
 }
+
+func TestDeleteDatasetTxPurgesResidualLogsAndConnectorTables(t *testing.T) {
+	db := setupServiceTestDB(t)
+	pushServiceDB(t, db)
+
+	insertDatasetUpdateKB(t, "kb-1", "tenant-1", "TargetKB")
+	insertDatasetUpdateKB(t, "kb-2", "tenant-1", "SiblingKB")
+
+	for _, row := range [][2]string{{"doc-1", "kb-1"}, {"doc-2", "kb-2"}} {
+		if err := db.Exec(
+			"INSERT INTO document (id, kb_id, name, parser_id, parser_config, type, created_by, suffix, location) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			row[0], row[1], row[0], "general", "{}", "pdf", "tenant-1", "pdf", "",
+		).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	curLog1 := "plog-cur-kb1"
+	histLog1 := "plog-hist-kb1"
+	compileLog1 := "plog-compile-kb1"
+	orphanDocLog1 := "plog-doconly-kb1"
+	curLog2 := "plog-cur-kb2"
+	compileLog2 := "plog-compile-kb2"
+
+	tasks := []entity.IngestionTask{
+		{ID: "task-cur-kb1", UserID: "tenant-1", DocumentID: "doc-1", DatasetID: "kb-1", Status: common.COMPLETED, PipelineLogID: &curLog1},
+		{ID: "task-cur-kb2", UserID: "tenant-1", DocumentID: "doc-2", DatasetID: "kb-2", Status: common.COMPLETED, PipelineLogID: &curLog2},
+	}
+	if err := db.Create(&tasks).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	run1, run2 := 1, 2
+	hugeMsg := "long progress log"
+	pipelineLogs := []entity.PipelineOperationLog{
+		{
+			ID: histLog1, DocumentID: "doc-1", RunCount: &run1, TenantID: "tenant-1", KbID: "kb-1",
+			ParserID: "general", DocumentName: "doc-1", DocumentSuffix: "pdf", DocumentType: "pdf",
+			SourceFrom: "local", OperationStatus: "DONE", ProgressMsg: &hugeMsg, DSL: entity.JSONMap{"nodes": []any{"n1"}},
+		},
+		{
+			ID: curLog1, DocumentID: "doc-1", RunCount: &run2, TenantID: "tenant-1", KbID: "kb-1",
+			ParserID: "general", DocumentName: "doc-1", DocumentSuffix: "pdf", DocumentType: "pdf",
+			SourceFrom: "local", OperationStatus: "DONE", ProgressMsg: &hugeMsg, DSL: entity.JSONMap{"nodes": []any{"n2"}},
+		},
+		{
+			ID: compileLog1, DocumentID: entity.DatasetLogDocumentID, TenantID: "tenant-1", KbID: "kb-1",
+			ParserID: "knowledge_compile", DocumentName: "Graph", DocumentType: "dataset",
+			SourceFrom: "knowledgebase", TaskType: "Graph", OperationStatus: "DONE",
+		},
+		{
+			// Legacy row referencing doc-1 even if kb_id were blank/mismatched.
+			ID: orphanDocLog1, DocumentID: "doc-1", TenantID: "tenant-1", KbID: "",
+			ParserID: "general", DocumentName: "doc-1", DocumentSuffix: "pdf", DocumentType: "pdf",
+			SourceFrom: "local", OperationStatus: "FAIL",
+		},
+		{
+			ID: curLog2, DocumentID: "doc-2", RunCount: &run1, TenantID: "tenant-1", KbID: "kb-2",
+			ParserID: "general", DocumentName: "doc-2", DocumentSuffix: "pdf", DocumentType: "pdf",
+			SourceFrom: "local", OperationStatus: "DONE",
+		},
+		{
+			ID: compileLog2, DocumentID: entity.DatasetLogDocumentID, TenantID: "tenant-1", KbID: "kb-2",
+			ParserID: "knowledge_compile", DocumentName: "Wiki", DocumentType: "dataset",
+			SourceFrom: "knowledgebase", TaskType: "Wiki", OperationStatus: "DONE",
+		},
+	}
+	if err := db.Create(&pipelineLogs).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	taskLogs := []entity.IngestionTaskLog{
+		// Current document task log
+		{TaskID: "task-cur-kb1", PipelineLogID: &curLog1, Checkpoint: entity.JSONMap{}},
+		// Historical re-parse log whose old IngestionTask ("deleted-old-task-kb1") was already deleted on re-parse
+		{TaskID: "deleted-old-task-kb1", PipelineLogID: &histLog1, Checkpoint: entity.JSONMap{}},
+		// Dataset-level compilation log (task_id == pipeline_log_id == compileLog1)
+		{TaskID: compileLog1, PipelineLogID: &compileLog1, Checkpoint: entity.JSONMap{}},
+		// Legacy dataset log keyed only by task_id = orphanDocLog1 (pipeline_log_id nil)
+		{TaskID: orphanDocLog1, Checkpoint: entity.JSONMap{}},
+		// Sibling dataset logs that must remain untouched
+		{TaskID: "task-cur-kb2", PipelineLogID: &curLog2, Checkpoint: entity.JSONMap{}},
+		{TaskID: compileLog2, PipelineLogID: &compileLog2, Checkpoint: entity.JSONMap{}},
+	}
+	if err := db.Create(&taskLogs).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	connectorLinks := []entity.Connector2Kb{
+		{ID: "c2kb-1", ConnectorID: "conn-1", KbID: "kb-1", AutoParse: "1"},
+		{ID: "c2kb-2", ConnectorID: "conn-1", KbID: "kb-2", AutoParse: "1"},
+	}
+	if err := db.Create(&connectorLinks).Error; err != nil {
+		t.Fatal(err)
+	}
+	syncLogs := []entity.SyncLogs{
+		{ID: "sync-1", ConnectorID: "conn-1", TaskType: "sync", Status: "DONE", ErrorMsg: "", KbID: "kb-1"},
+		{ID: "sync-2", ConnectorID: "conn-1", TaskType: "sync", Status: "DONE", ErrorMsg: "", KbID: "kb-2"},
+	}
+	if err := db.Create(&syncLogs).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	kb1, err := dao.NewKnowledgebaseDAO().GetByID(t.Context(), db, "kb-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := testDatasetUpdateService(t)
+	if _, err := svc.DeleteDatasetTx(t.Context(), db, kb1); err != nil {
+		t.Fatalf("DeleteDatasetTx: %v", err)
+	}
+
+	var remainingPLogs []string
+	if err := db.Model(&entity.PipelineOperationLog{}).Order("id").Pluck("id", &remainingPLogs).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(remainingPLogs) != 2 || remainingPLogs[0] != compileLog2 || remainingPLogs[1] != curLog2 {
+		t.Fatalf("remaining pipeline_operation_log IDs = %v, want [%s %s]", remainingPLogs, compileLog2, curLog2)
+	}
+
+	var remainingTaskLogIDs []string
+	if err := db.Model(&entity.IngestionTaskLog{}).Order("task_id").Pluck("task_id", &remainingTaskLogIDs).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(remainingTaskLogIDs) != 2 || remainingTaskLogIDs[0] != compileLog2 || remainingTaskLogIDs[1] != "task-cur-kb2" {
+		t.Fatalf("remaining ingestion_task_log task_ids = %v, want [%s task-cur-kb2]", remainingTaskLogIDs, compileLog2)
+	}
+
+	var remainingSyncIDs []string
+	if err := db.Model(&entity.SyncLogs{}).Order("id").Pluck("id", &remainingSyncIDs).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(remainingSyncIDs) != 1 || remainingSyncIDs[0] != "sync-2" {
+		t.Fatalf("remaining sync_logs = %v, want [sync-2]", remainingSyncIDs)
+	}
+
+	var remainingLinks []string
+	if err := db.Model(&entity.Connector2Kb{}).Order("id").Pluck("id", &remainingLinks).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(remainingLinks) != 1 || remainingLinks[0] != "c2kb-2" {
+		t.Fatalf("remaining connector2kb = %v, want [c2kb-2]", remainingLinks)
+	}
+}

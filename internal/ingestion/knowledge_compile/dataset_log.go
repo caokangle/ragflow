@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -186,6 +187,15 @@ func (c *Consumer) startDatasetCompileLog(ctx context.Context, tenantID, dataset
 		}
 	}
 	return c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if strings.TrimSpace(datasetID) != "" {
+			alive, err := knowledgebaseExists(tx.WithContext(ctx), datasetID, false)
+			if err != nil {
+				return err
+			}
+			if !alive {
+				return nil
+			}
+		}
 		for _, taskType := range sortedTaskTypesFromGroups(groups) {
 			entryData := make([]any, 0, len(groups[taskType]))
 			for _, entry := range groups[taskType] {
@@ -262,7 +272,19 @@ func (c *Consumer) recordDatasetCompileLogEvent(ctx context.Context, logID strin
 	return c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var log entity.PipelineOperationLog
 		if err := tx.WithContext(ctx).Where("id = ?", logID).First(&log).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
 			return err
+		}
+		if strings.TrimSpace(log.KbID) != "" {
+			alive, err := knowledgebaseExists(tx.WithContext(ctx), log.KbID, false)
+			if err != nil {
+				return err
+			}
+			if !alive {
+				return nil
+			}
 		}
 		duration := log.ProcessDuration
 		if log.ProcessBeginAt != nil {
@@ -276,6 +298,25 @@ func (c *Consumer) recordDatasetCompileLogEvent(ctx context.Context, logID strin
 			return err
 		}
 		return createDatasetLogEvent(ctx, tx, logID, eventType, message)
+	})
+}
+
+func (c *Consumer) purgeDeletedDatasetCompileLog(ctx context.Context, claimToken string, taskTypes []string) error {
+	if c.db == nil || claimToken == "" || len(taskTypes) == 0 {
+		return nil
+	}
+	logIDs := make([]string, 0, len(taskTypes))
+	for _, taskType := range taskTypes {
+		logIDs = append(logIDs, datasetCompileLogID(claimToken, taskType))
+	}
+	return c.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.WithContext(ctx).Where("task_id IN ?", logIDs).Delete(&entity.IngestionTaskLog{}).Error; err != nil {
+			return err
+		}
+		if err := tx.WithContext(ctx).Where("pipeline_log_id IN ?", logIDs).Delete(&entity.IngestionTaskLog{}).Error; err != nil {
+			return err
+		}
+		return tx.WithContext(ctx).Where("id IN ?", logIDs).Delete(&entity.PipelineOperationLog{}).Error
 	})
 }
 

@@ -975,16 +975,30 @@ func TestRemoveDocumentKeepFileDeletesTaskBeforePurgingState(t *testing.T) {
 
 func TestDocumentCleanupRecordsCallerSpecificTaskCancellationReason(t *testing.T) {
 	tests := []struct {
-		name string
-		run  func(*DocumentService, *entity.Document) error
-		want string
+		name       string
+		setup      func(*DocumentService)
+		run        func(*DocumentService, *entity.Document) error
+		wantErr    bool
+		purgesLogs bool
+		want       string
 	}{
 		{
-			name: "delete document",
+			name: "delete document task cleanup",
+			setup: func(svc *DocumentService) {
+				svc.docEngine = &failingDeleteDocEngine{err: errors.New("stop before db delete")}
+			},
 			run: func(svc *DocumentService, _ *entity.Document) error {
 				return svc.deleteDocumentFull(t.Context(), "doc-1")
 			},
-			want: taskTerminalMessageDocumentDeleted,
+			wantErr: true,
+			want:    taskTerminalMessageDocumentDeleted,
+		},
+		{
+			name: "delete document full purge",
+			run: func(svc *DocumentService, _ *entity.Document) error {
+				return svc.deleteDocumentFull(t.Context(), "doc-1")
+			},
+			purgesLogs: true,
 		},
 		{
 			name: "remove document keep file",
@@ -1012,12 +1026,34 @@ func TestDocumentCleanupRecordsCallerSpecificTaskCancellationReason(t *testing.T
 
 			svc := testDocumentService(t)
 			svc.purgeTaskState = func(context.Context, string) error { return nil }
+			if tt.setup != nil {
+				tt.setup(svc)
+			}
 			doc, err := svc.documentDAO.GetByID(t.Context(), db, "doc-1")
 			if err != nil {
 				t.Fatalf("load document: %v", err)
 			}
-			if err := tt.run(svc, doc); err != nil {
+			err = tt.run(svc, doc)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("%s: expected error", tt.name)
+				}
+			} else if err != nil {
 				t.Fatalf("%s: %v", tt.name, err)
+			}
+
+			if tt.purgesLogs {
+				var taskLogCount, pipelineLogCount int64
+				if err := db.Model(&entity.IngestionTaskLog{}).Where("pipeline_log_id = ?", "parse-run-1").Count(&taskLogCount).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Model(&entity.PipelineOperationLog{}).Where("document_id = ?", "doc-1").Count(&pipelineLogCount).Error; err != nil {
+					t.Fatal(err)
+				}
+				if taskLogCount != 0 || pipelineLogCount != 0 {
+					t.Fatalf("expected logs purged on full document delete, got taskLogs=%d pipelineLogs=%d", taskLogCount, pipelineLogCount)
+				}
+				return
 			}
 
 			var terminal entity.IngestionTaskLog

@@ -18,6 +18,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 
 	"ragflow/internal/common"
 	"ragflow/internal/entity"
+	"ragflow/internal/ingestion/component"
 	taskpkg "ragflow/internal/ingestion/task"
 	"ragflow/internal/service/chunkversion"
 	"ragflow/internal/service/datasetversion"
@@ -100,6 +102,10 @@ func (u *docStateUpdater) apply(ctx context.Context, r *taskpkg.PipelineResult) 
 		}
 	}
 	if err := u.docSvc.ApplyDocCounts(ctx, r.DocID, r.KbID, r.ChunkCount, r.TokenConsumption, r.Duration); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			u.purgeDeletedDocumentArtifacts(ctx, r)
+			return taskpkg.ErrDocumentDeleted
+		}
 		common.Warn(fmt.Sprintf("failed to apply doc counts: %v", err))
 	}
 	// The diff uses every row the run wrote, not just the source chunks: the
@@ -112,6 +118,28 @@ func (u *docStateUpdater) apply(ctx context.Context, r *taskpkg.PipelineResult) 
 	}
 	u.removeDroppedChunks(ctx, r, dropped)
 	return nil
+}
+
+const deletedDocPostWriteCleanupTimeout = 15 * time.Second
+
+func (u *docStateUpdater) purgeDeletedDocumentArtifacts(ctx context.Context, r *taskpkg.PipelineResult) {
+	if r == nil {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deletedDocPostWriteCleanupTimeout)
+	defer cancel()
+	if u.engine != nil && r.TenantID != "" && r.DocID != "" && r.KbID != "" {
+		indexName := fmt.Sprintf("ragflow_%s", r.TenantID)
+		if _, err := u.engine.DeleteChunks(cleanupCtx, map[string]interface{}{
+			"doc_id": r.DocID,
+		}, indexName, r.KbID); err != nil {
+			common.Warn("Ingestion: failed to purge ghost chunks for concurrently deleted document",
+				zap.String("document_id", r.DocID),
+				zap.String("dataset_id", r.KbID),
+				zap.Error(err))
+		}
+	}
+	component.CleanupUploadedChunkImages(cleanupCtx, r.KbID, r.UploadedImageKeys)
 }
 
 // removeDroppedChunks deletes the engine rows of the chunks a re-parse did not

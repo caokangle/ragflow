@@ -333,9 +333,10 @@ func (e *Engine) DeleteMetadata(ctx context.Context, condition map[string]interf
 	// Execute delete by query. Refresh so follow-up reads/writes do not see
 	// the stale pre-delete state (mirrors Python's refresh semantics).
 	req := esapi.DeleteByQueryRequest{
-		Index:   []string{indexName},
-		Body:    bytes.NewReader(bodyBytes),
-		Refresh: func(b bool) *bool { return &b }(true),
+		Index:     []string{indexName},
+		Body:      bytes.NewReader(bodyBytes),
+		Conflicts: "proceed",
+		Refresh:   func(b bool) *bool { return &b }(true),
 	}
 
 	res, err := req.Do(ctx, e.client)

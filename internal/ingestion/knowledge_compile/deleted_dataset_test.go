@@ -31,6 +31,7 @@ import (
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 
+	"ragflow/internal/common"
 	"ragflow/internal/dao"
 	"ragflow/internal/entity"
 	kccommon "ragflow/internal/ingestion/component/knowledge_compiler/common"
@@ -85,6 +86,18 @@ func seedTestDocument(t *testing.T, db *gorm.DB, kbID, tenantID, docID string) {
 
 func deleteTestDatasetRows(t *testing.T, db *gorm.DB, kbID string) {
 	t.Helper()
+	var logIDs []string
+	if err := db.Model(&entity.PipelineOperationLog{}).Where("kb_id = ?", kbID).Pluck("id", &logIDs).Error; err != nil {
+		t.Fatalf("list dataset pipeline logs %s: %v", kbID, err)
+	}
+	if len(logIDs) > 0 {
+		if err := db.Where("task_id IN ? OR pipeline_log_id IN ?", logIDs, logIDs).Delete(&entity.IngestionTaskLog{}).Error; err != nil {
+			t.Fatalf("delete dataset task logs %s: %v", kbID, err)
+		}
+		if err := db.Where("id IN ?", logIDs).Delete(&entity.PipelineOperationLog{}).Error; err != nil {
+			t.Fatalf("delete dataset pipeline logs %s: %v", kbID, err)
+		}
+	}
 	for _, model := range []interface{}{
 		&entity.Knowledgebase{},
 	} {
@@ -1018,25 +1031,26 @@ func TestConsumerPurgesGhostEngineDataWhenDatasetDeletedDuringEngineWrite(t *tes
 
 func assertNoRunningDatasetLogs(t *testing.T, db *gorm.DB, kbID string) {
 	t.Helper()
-	var logs []entity.PipelineOperationLog
-	if err := db.Where("kb_id = ?", kbID).Find(&logs).Error; err != nil {
+	var plogCount int64
+	if err := db.Model(&entity.PipelineOperationLog{}).Where("kb_id = ?", kbID).Count(&plogCount).Error; err != nil {
 		t.Fatalf("query dataset logs for %s: %v", kbID, err)
 	}
-	if len(logs) == 0 {
-		t.Fatalf("expected dataset log rows for %s to have been created and finalized", kbID)
+	if plogCount != 0 {
+		t.Fatalf("expected 0 orphan PipelineOperationLog rows for deleted dataset %s, got %d", kbID, plogCount)
 	}
-	for _, logRow := range logs {
-		if logRow.OperationStatus != "CANCEL" || logRow.Progress != -1 {
-			t.Fatalf("dataset log %s was not finalized on deleted dataset exit: status=%q progress=%v",
-				logRow.ID, logRow.OperationStatus, logRow.Progress)
-		}
+	var tlogCount int64
+	if err := db.Model(&entity.IngestionTaskLog{}).Count(&tlogCount).Error; err != nil {
+		t.Fatalf("query ingestion task logs for %s: %v", kbID, err)
+	}
+	if tlogCount != 0 {
+		t.Fatalf("expected 0 orphan IngestionTaskLog rows after deleted dataset %s exit, got %d", kbID, tlogCount)
 	}
 }
 
 // TestConsumerFinalizesDatasetLogWhenDatasetDeleted verifies that all three
 // deleted-dataset early-exit paths in processClaim (heartbeat loss, mid-batch
-// errDatasetDeleted, and Ack errDatasetDeleted) finalize any RUNNING
-// PipelineOperationLog row to CANCEL instead of leaving it orphaned.
+// errDatasetDeleted, and Ack errDatasetDeleted) purge any raced dataset log rows
+// and never re-insert orphan PipelineOperationLog or IngestionTaskLog rows.
 func TestConsumerFinalizesDatasetLogWhenDatasetDeleted(t *testing.T) {
 	t.Run("mid-batch errDatasetDeleted", func(t *testing.T) {
 		db, s := newDeletedDatasetTestDB(t)
@@ -1515,4 +1529,27 @@ func TestConsumerDrainsInFlightEngineWritesBeforeDeletedDatasetPurge(t *testing.
 	}
 	assertCompileTablesZero(t, db, "kb-drain")
 	assertNoRunningDatasetLogs(t, db, "kb-drain")
+}
+
+func TestDatasetCompileLogSkipsInsertOrReviveWhenKnowledgebaseDeleted(t *testing.T) {
+	db, s := newDeletedDatasetTestDB(t)
+	consumer := NewConsumer(s)
+	consumer.db = db
+
+	entries := []BacklogEntry{{
+		DocID:     "doc-1",
+		EventType: string(EventTypeCompleted),
+		Variants:  []string{"wiki"},
+		TaskTypes: []string{kccommon.TaskTypeWiki},
+	}}
+	if err := consumer.startDatasetCompileLog(t.Context(), "tenant-1", "kb-already-gone", "tok-1", entries); err != nil {
+		t.Fatalf("startDatasetCompileLog on deleted kb: %v", err)
+	}
+	if err := consumer.updateDatasetCompileLog(t.Context(), "tok-1", []string{kccommon.TaskTypeWiki}, 0.5, "midway"); err != nil {
+		t.Fatalf("updateDatasetCompileLog on deleted kb: %v", err)
+	}
+	if err := consumer.finishDatasetCompileLog(t.Context(), "tok-1", []string{kccommon.TaskTypeWiki}, common.STOPPED, "stopped", -1); err != nil {
+		t.Fatalf("finishDatasetCompileLog on deleted kb: %v", err)
+	}
+	assertNoRunningDatasetLogs(t, db, "kb-already-gone")
 }

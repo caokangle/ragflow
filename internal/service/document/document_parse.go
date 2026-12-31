@@ -810,12 +810,13 @@ func (s *DocumentService) deleteDocumentChunkImages(ctx context.Context, indexNa
 	for offset := 0; ; offset += pageSize {
 		batchCtx, cancel := context.WithTimeout(ctx, cleanupBatchTimeout)
 		result, err := s.docEngine.Search(batchCtx, &enginetypes.SearchRequest{
-			IndexNames:   []string{indexName},
-			KbIDs:        []string{datasetID},
-			Offset:       offset,
-			Limit:        pageSize,
-			SelectFields: []string{"id", "img_id", "compile_kwd"},
-			Filter:       map[string]interface{}{"doc_id": documentID},
+			IndexNames:         []string{indexName},
+			KbIDs:              []string{datasetID},
+			Offset:             offset,
+			Limit:              pageSize,
+			SelectFields:       []string{"id", "img_id", "compile_kwd"},
+			Filter:             map[string]interface{}{"doc_id": documentID},
+			IncludeUnavailable: true,
 		})
 		if err != nil {
 			cancel()

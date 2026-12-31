@@ -98,7 +98,18 @@ type PipelineResult struct {
 	// reaches its terminal COMPLETED state.
 	CompiledVariants  []string
 	CompiledTaskTypes []string
+	// UploadedImageKeys lists the storage object keys uploaded for chunks in
+	// this run so a concurrent document/dataset deletion detected right after
+	// index writing can remove orphan chunk images if the dataset bucket still
+	// exists.
+	UploadedImageKeys []string
 }
+
+// ErrDocumentDeleted indicates the target document (or its owning dataset) was
+// physically deleted before or during pipeline output persistence.
+var ErrDocumentDeleted = errors.New("ingestion document deleted")
+
+const deletedDocCleanupTimeout = 15 * time.Second
 
 type PipelineExecutor struct {
 	taskCtx     *TaskContext
@@ -478,11 +489,24 @@ func (s *PipelineExecutor) processOutput(ctx context.Context, pipelineOutput map
 	// Final per-document structures and ordinary source chunks are written with
 	// available_int=1 unless the document itself is disabled (status=0).
 	markCompiledProductsHidden(chunks)
+	indexChunks := append(chunks, parentChunks...)
+	uploadedImageKeys := uploadedChunkImageKeys(s.taskCtx.Doc.KbID, indexChunks)
+
 	// Reload status immediately before write: LoadFromIngestionTask copied a
 	// snapshot that may be stale if BatchUpdateDocumentStatus ran mid-pipeline.
+	// Reusing this single pre-write lookup also intercepts documents deleted
+	// mid-parse with zero extra hot-path queries.
 	docStatus := s.taskCtx.Doc.Status
 	if s.deps.DB != nil {
-		if persisted, err := dao.NewDocumentDAO().GetByID(ctx, s.deps.DB, s.taskCtx.Doc.ID); err == nil && persisted != nil {
+		persisted, err := dao.NewDocumentDAO().GetByID(ctx, s.deps.DB, s.taskCtx.Doc.ID)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deletedDocCleanupTimeout)
+			component.CleanupUploadedChunkImages(cleanupCtx, s.taskCtx.Doc.KbID, uploadedImageKeys)
+			cancel()
+			s.purgeRunState(ctx)
+			return nil, ErrDocumentDeleted
+		}
+		if err == nil && persisted != nil {
 			docStatus = persisted.Status
 			s.taskCtx.Doc.Status = persisted.Status
 		} else if err != nil {
@@ -495,7 +519,6 @@ func (s *PipelineExecutor) processOutput(ctx context.Context, pipelineOutput map
 	if err != nil {
 		return nil, err
 	}
-	indexChunks := append(chunks, parentChunks...)
 	indexdoc.StampDatasetPagerank(indexChunks, s.taskCtx.KB.Pagerank)
 	indexWriteStart := time.Now()
 	finishIndexWrite := agentruntime.TrackIO(ctx, "Indexer", "Write chunks", fmt.Sprintf("count=%d", len(indexChunks)))
@@ -507,12 +530,22 @@ func (s *PipelineExecutor) processOutput(ctx context.Context, pipelineOutput map
 	}
 	agentruntime.ReportIOProgress(ctx, "Indexer", indexMessage)
 	if indexWriteErr != nil {
+		if s.isDocumentDeleted(ctx) {
+			s.cleanupDeletedDocumentAfterWrite(ctx, uploadedImageKeys)
+			s.purgeRunState(ctx)
+			return nil, ErrDocumentDeleted
+		}
 		if cleanupErr := s.compensateFailedIndexWrite(ctx, indexChunks); cleanupErr != nil {
 			return nil, fmt.Errorf("write chunks: %w; compensate partial index write: %v", indexWriteErr, cleanupErr)
 		}
 		return nil, fmt.Errorf("write chunks: %w", indexWriteErr)
 	}
 	if err := s.reconcileDocumentCompiledProducts(ctx, oldCompiledProductIDs, chunks); err != nil {
+		if s.isDocumentDeleted(ctx) {
+			s.cleanupDeletedDocumentAfterWrite(ctx, uploadedImageKeys)
+			s.purgeRunState(ctx)
+			return nil, ErrDocumentDeleted
+		}
 		return nil, err
 	}
 	// The per-document wiki page rows are the input the dataset-level merge and
@@ -529,6 +562,11 @@ func (s *PipelineExecutor) processOutput(ctx context.Context, pipelineOutput map
 		return nil, err
 	}
 	if err := putWikiActiveStates(ctx, s.deps.Engine, activeStates); err != nil {
+		if s.isDocumentDeleted(ctx) {
+			s.cleanupDeletedDocumentAfterWrite(ctx, uploadedImageKeys)
+			s.purgeRunState(ctx)
+			return nil, ErrDocumentDeleted
+		}
 		return nil, fmt.Errorf("persist Wiki active MAP state: %w", err)
 	}
 	// The active MAP state is the one compile input neither replay can produce:
@@ -584,7 +622,66 @@ func (s *PipelineExecutor) processOutput(ctx context.Context, pipelineOutput map
 		AutoMetadataEnabled:   autoMetaEnabled,
 		CompiledVariants:      eventVariants,
 		CompiledTaskTypes:     eventTaskTypes,
+		UploadedImageKeys:     uploadedImageKeys,
 	}, nil
+}
+
+func uploadedChunkImageKeys(kbID string, chunks []map[string]any) []string {
+	if len(chunks) == 0 {
+		return nil
+	}
+	prefix := kbID + "-"
+	seen := make(map[string]struct{})
+	var keys []string
+	for _, chunk := range chunks {
+		imgID, _ := chunk["img_id"].(string)
+		imgID = strings.TrimSpace(imgID)
+		if imgID == "" {
+			continue
+		}
+		key := imgID
+		if kbID != "" && strings.HasPrefix(imgID, prefix) && len(imgID) > len(prefix) {
+			key = strings.TrimPrefix(imgID, prefix)
+		}
+		if key == "" {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+func (s *PipelineExecutor) isDocumentDeleted(ctx context.Context) bool {
+	if s == nil || s.deps == nil || s.deps.DB == nil || s.taskCtx == nil || s.taskCtx.Doc.ID == "" {
+		return false
+	}
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, err := dao.NewDocumentDAO().GetByID(checkCtx, s.deps.DB, s.taskCtx.Doc.ID)
+	return errors.Is(err, gorm.ErrRecordNotFound)
+}
+
+func (s *PipelineExecutor) cleanupDeletedDocumentAfterWrite(ctx context.Context, uploadedImageKeys []string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deletedDocCleanupTimeout)
+	defer cancel()
+	if s.deleteChunksFunc != nil && s.taskCtx.Doc.ID != "" && s.taskCtx.Doc.KbID != "" {
+		if _, err := s.deleteChunksFunc(
+			cleanupCtx,
+			map[string]any{"doc_id": s.taskCtx.Doc.ID},
+			s.indexWriter.baseName,
+			s.taskCtx.Doc.KbID,
+		); err != nil {
+			common.Warn("failed to purge ghost chunks after concurrent document deletion",
+				zap.String("document_id", s.taskCtx.Doc.ID),
+				zap.String("dataset_id", s.taskCtx.Doc.KbID),
+				zap.Error(err))
+		}
+	}
+	component.CleanupUploadedChunkImages(cleanupCtx, s.taskCtx.Doc.KbID, uploadedImageKeys)
 }
 
 func (s *PipelineExecutor) purgeRunState(ctx context.Context) {

@@ -20,9 +20,10 @@ func TestDatasetCompileLogLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(&entity.PipelineOperationLog{}, &entity.IngestionTaskLog{}); err != nil {
+	if err := db.AutoMigrate(&entity.Knowledgebase{}, &entity.PipelineOperationLog{}, &entity.IngestionTaskLog{}); err != nil {
 		t.Fatalf("migrate ingestion logs: %v", err)
 	}
+	seedTestKnowledgebase(t, db, "kb-1", "tenant-1")
 
 	consumer := &Consumer{db: db}
 	entries := []BacklogEntry{

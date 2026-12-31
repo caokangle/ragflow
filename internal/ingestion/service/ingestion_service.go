@@ -917,18 +917,47 @@ func (e *Ingestor) executeTaskWithHeartbeat(ctx context.Context, taskCtx *taskpk
 // on failure/cancel/shutdown paths whose context is typically already
 // cancelled, and a contaminated context would make the terminal write fail
 // exactly when it matters most.
+func isTaskNotFoundError(err error) bool {
+	return errors.Is(err, common.ErrTaskNotFound) || errors.Is(err, gorm.ErrRecordNotFound)
+}
+
 func (e *Ingestor) markStopped(ctx context.Context, taskID string) bool {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if _, err := e.ingestionTaskSvc.RequestStop(ctx, taskID); err != nil {
+		if isTaskNotFoundError(err) {
+			return true
+		}
 		common.Error(fmt.Sprintf("markStopped: RequestStop task %s: %v", taskID, err), err)
 		return false
 	}
 	if err := e.ingestionTaskSvc.MarkStopped(ctx, taskID); err != nil {
+		if isTaskNotFoundError(err) {
+			return true
+		}
 		common.Error(fmt.Sprintf("markStopped: MarkStopped task %s: %v", taskID, err), err)
 		return false
 	}
 	return true
+}
+
+func (e *Ingestor) settleDeletedTargetTask(ctx context.Context, taskID string) bool {
+	if taskID == "" || e.ingestionTaskSvc == nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	task, err := e.ingestionTaskSvc.GetTask(ctx, taskID)
+	if err != nil {
+		if isTaskNotFoundError(err) {
+			return true
+		}
+		return false
+	}
+	if task.Status == common.COMPLETED || task.Status == common.STOPPED || task.Status == common.FAILED {
+		return true
+	}
+	return e.markStopped(ctx, taskID)
 }
 
 // markFailed persists FAILED status for the task and reports whether the
@@ -940,6 +969,9 @@ func (e *Ingestor) markFailed(ctx context.Context, taskID, reason string) bool {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if uErr := e.ingestionTaskSvc.MarkFailed(ctx, taskID, reason); uErr != nil {
+		if isTaskNotFoundError(uErr) {
+			return true
+		}
 		common.Error(fmt.Sprintf("Failed to set task %s to FAILED", taskID), uErr)
 		return false
 	}
@@ -972,6 +1004,10 @@ func (e *Ingestor) runTask(ctx context.Context, task *entity.IngestionTask) bool
 
 	if err := e.runDocumentTask(ctx, task); err != nil {
 		e.clearPendingCompileEvent(task.ID)
+		if errors.Is(err, taskpkg.ErrDocumentDeleted) {
+			common.Info(fmt.Sprintf("Task %s aborted because target document or dataset was deleted", task.ID))
+			return e.settleDeletedTargetTask(ctx, task.ID)
+		}
 		if errors.Is(err, context.Canceled) {
 			if e.ctx.Err() != nil || e.dispatchCtx.Err() != nil {
 				common.Info(fmt.Sprintf("Task %s pipeline interrupted by ingestor shutdown, leaving for redelivery", task.ID))
@@ -1199,16 +1235,17 @@ func (e *Ingestor) ackOrNack(taskCtx *taskpkg.TaskContext, terminal bool) {
 	}
 }
 
-// defaultCancelCheck reports whether the task's DB status is STOPPING, the
-// single cancel signal set by RequestStop's RUNNING → STOPPING CAS. A
-// detached Redis flag was removed: its write could land after a stop
-// finalized and a retry opened a new run, spuriously cancelling the new run.
+// defaultCancelCheck reports whether the task has been requested to stop,
+// forcefully marked STOPPED (e.g. after dataset delete stop-wait timeout), or
+// physically removed by dataset/document deletion (ErrTaskNotFound /
+// gorm.ErrRecordNotFound). Transient DB errors return false so temporary
+// database blips never cancel active parse tasks.
 func (e *Ingestor) defaultCancelCheck(ctx context.Context, taskID string) bool {
 	task, err := e.ingestionTaskSvc.GetTask(ctx, taskID)
 	if err != nil {
-		return false
+		return isTaskNotFoundError(err)
 	}
-	return task.Status == common.STOPPING
+	return task.Status == common.STOPPING || task.Status == common.STOPPED
 }
 
 const pollCancelInterval = 500 * time.Millisecond
@@ -1413,7 +1450,17 @@ func (e *Ingestor) defaultRunDocumentTask(ctx context.Context, ingestionTask *en
 	// identity.
 	historyCtx := datasetversion.WithActor(ctx, ingestionTask.UserID)
 	if result != nil {
-		return e.docState.apply(historyCtx, result)
+		if err := e.docState.apply(historyCtx, result); err != nil {
+			if errors.Is(err, taskpkg.ErrDocumentDeleted) {
+				e.clearPendingCompileEvent(ingestionTask.ID)
+			}
+			return err
+		}
+		return nil
+	}
+	if e.isTargetDeleted(historyCtx, ingestionTask) {
+		e.clearPendingCompileEvent(ingestionTask.ID)
+		return taskpkg.ErrDocumentDeleted
 	}
 	// A run that wrote no chunks still changes the history when it cleared the
 	// chunks an earlier parse left behind. recordParseVersion works that out from
@@ -1477,6 +1524,26 @@ func (e *Ingestor) publishPendingCompileEvent(ctx context.Context, task *entity.
 	}
 }
 
+func (e *Ingestor) isTargetDeleted(ctx context.Context, ingestionTask *entity.IngestionTask) bool {
+	if ingestionTask == nil || e.deps == nil || e.deps.DB == nil {
+		return false
+	}
+	db := e.deps.DB.WithContext(ctx)
+	if ingestionTask.DatasetID != "" {
+		var kbID string
+		if err := db.Model(&entity.Knowledgebase{}).Select("id").Where("id = ?", ingestionTask.DatasetID).Take(&kbID).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+			return true
+		}
+	}
+	if ingestionTask.DocumentID != "" {
+		var docID string
+		if err := db.Model(&entity.Document{}).Select("id").Where("id = ?", ingestionTask.DocumentID).Take(&docID).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Ingestor) recordTerminalPipelineLog(ctx context.Context, ingestionTask *entity.IngestionTask, status, message string, causes ...error) {
 	if ingestionTask == nil || status == "" {
 		return
@@ -1484,6 +1551,9 @@ func (e *Ingestor) recordTerminalPipelineLog(ctx context.Context, ingestionTask 
 	ctx = context.WithoutCancel(ctx)
 	if ingestionTask.PipelineLogID == nil || *ingestionTask.PipelineLogID == "" {
 		common.Warn(fmt.Sprintf("record terminal pipeline log for task %s: missing run identity", ingestionTask.ID))
+		return
+	}
+	if e.isTargetDeleted(ctx, ingestionTask) {
 		return
 	}
 	run, err := dao.NewPipelineOperationLogDAO().GetByID(ctx, e.deps.DB, *ingestionTask.PipelineLogID)

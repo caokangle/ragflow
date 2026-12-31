@@ -33,6 +33,7 @@ func setupServiceTestDB(t *testing.T) *gorm.DB {
 	models := []interface{}{
 		&entity.Document{},
 		&entity.Knowledgebase{},
+		&entity.PipelineOperationLog{},
 		&entity.Task{},
 		&entity.IngestionTask{},
 		&entity.IngestionTaskLog{},

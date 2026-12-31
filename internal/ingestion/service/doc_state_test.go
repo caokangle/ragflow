@@ -18,11 +18,15 @@ package service
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 	"time"
 
+	"gorm.io/gorm"
+
 	taskpkg "ragflow/internal/ingestion/task"
+	"ragflow/internal/storage"
 )
 
 type stubDocStateSvc struct {
@@ -34,6 +38,7 @@ type stubDocStateSvc struct {
 	gotDuration     float64
 	setCalled       bool
 	incrementCalled bool
+	applyErr        error
 }
 
 func (s *stubDocStateSvc) GetDocumentMetadataByID(ctx context.Context, docID string) (map[string]any, error) {
@@ -124,7 +129,7 @@ func (s *stubDocStateSvc) ApplyDocCounts(ctx context.Context, docID, kbID string
 	s.gotChunkNum = chunkNum
 	s.gotTokenNum = tokenNum
 	s.gotDuration = duration
-	return nil
+	return s.applyErr
 }
 
 func TestDocStateUpdater_NilResultIsNoop(t *testing.T) {
@@ -407,6 +412,77 @@ func TestDocStateUpdater_ManagedMetadataClearsStaleKeysAndPreservesUserFields(t 
 		}
 		if svc.metaData["interview_stage"] != "终面" {
 			t.Fatalf("user-maintained key lost: %#v", svc.metaData)
+		}
+	})
+}
+
+func TestDocStateUpdater_ApplyDocCountsNotFoundPurgesGhostChunksAndImages(t *testing.T) {
+	t.Run("document deleted while bucket still exists", func(t *testing.T) {
+		store := storage.NewMemoryStorage()
+		if err := store.Put(t.Context(), "kb-1", "img-1", []byte("png1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Put(t.Context(), "kb-1", "sibling-img", []byte("png2")); err != nil {
+			t.Fatal(err)
+		}
+		factory := storage.GetStorageFactory()
+		prevStore := factory.GetStorage()
+		factory.SetStorage(store)
+		t.Cleanup(func() { factory.SetStorage(prevStore) })
+
+		svc := &stubDocStateSvc{applyErr: gorm.ErrRecordNotFound}
+		deleter := &recordingChunkDeleter{}
+		u := &docStateUpdater{docSvc: svc, engine: deleter}
+
+		err := u.apply(t.Context(), &taskpkg.PipelineResult{
+			DocID:             "doc-1",
+			KbID:              "kb-1",
+			TenantID:          "tenant-1",
+			ChunkCount:        2,
+			TokenConsumption:  40,
+			UploadedImageKeys: []string{"img-1"},
+		})
+		if !errors.Is(err, taskpkg.ErrDocumentDeleted) {
+			t.Fatalf("apply err = %v, want ErrDocumentDeleted", err)
+		}
+		if len(deleter.conditions) != 1 || deleter.indexNames[0] != "ragflow_tenant-1" || deleter.conditions[0]["doc_id"] != "doc-1" {
+			t.Fatalf("expected bounded DeleteChunks({doc_id: doc-1}), got indexNames=%v conditions=%v", deleter.indexNames, deleter.conditions)
+		}
+		if store.ObjExist(t.Context(), "kb-1", "img-1") {
+			t.Fatal("orphan chunk image img-1 was not removed")
+		}
+		if !store.ObjExist(t.Context(), "kb-1", "sibling-img") {
+			t.Fatal("sibling image must remain intact")
+		}
+	})
+
+	t.Run("dataset deleted and bucket already removed never recreates bucket", func(t *testing.T) {
+		store := storage.NewMemoryStorage()
+		factory := storage.GetStorageFactory()
+		prevStore := factory.GetStorage()
+		factory.SetStorage(store)
+		t.Cleanup(func() { factory.SetStorage(prevStore) })
+
+		svc := &stubDocStateSvc{applyErr: gorm.ErrRecordNotFound}
+		deleter := &recordingChunkDeleter{}
+		u := &docStateUpdater{docSvc: svc, engine: deleter}
+
+		err := u.apply(t.Context(), &taskpkg.PipelineResult{
+			DocID:             "doc-1",
+			KbID:              "kb-deleted",
+			TenantID:          "tenant-1",
+			ChunkCount:        1,
+			TokenConsumption:  10,
+			UploadedImageKeys: []string{"img-1"},
+		})
+		if !errors.Is(err, taskpkg.ErrDocumentDeleted) {
+			t.Fatalf("apply err = %v, want ErrDocumentDeleted", err)
+		}
+		if len(deleter.conditions) != 1 || deleter.conditions[0]["doc_id"] != "doc-1" {
+			t.Fatalf("expected fallback DeleteChunks({doc_id: doc-1}), got %v", deleter.conditions)
+		}
+		if store.BucketExists(t.Context(), "kb-deleted") {
+			t.Fatal("deleted dataset bucket kb-deleted must never be recreated")
 		}
 	})
 }

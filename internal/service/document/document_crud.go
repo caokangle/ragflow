@@ -372,6 +372,15 @@ func (s *DocumentService) deleteDocumentFull(ctx context.Context, docID string) 
 		return err
 	}
 
+	var ingestionTaskIDs []string
+	if dao.DB != nil {
+		if err := dao.DB.WithContext(ctx).Model(&entity.IngestionTask{}).
+			Where("document_id = ?", docID).
+			Pluck("id", &ingestionTaskIDs).Error; err != nil {
+			return fmt.Errorf("list ingestion tasks for document %s cleanup: %w", docID, err)
+		}
+	}
+
 	// Settle and delete the task before purging its cache state. A conditional
 	// delete failure leaves the document and the newly active run intact.
 	if err := s.cleanupDocumentTask(ctx, docID, taskTerminalMessageDocumentDeleted); err != nil {
@@ -389,10 +398,31 @@ func (s *DocumentService) deleteDocumentFull(ctx context.Context, docID string) 
 	if typeErr != nil {
 		return fmt.Errorf("resolve knowledge compile types for document %s: %w", docID, typeErr)
 	}
+	// Purge source chunk images from object storage strictly before DeleteChunks
+	// removes the source chunk records from ES, and strictly outside any MySQL
+	// transaction. Non-fatal storage/search errors are logged without blocking
+	// document deletion unless the caller's context was cancelled.
+	if s.docEngine != nil {
+		indexName := fmt.Sprintf("ragflow_%s", kb.TenantID)
+		exists, existsErr := s.docEngine.ChunkStoreExists(ctx, indexName, doc.KbID)
+		if existsErr != nil {
+			if ctx.Err() != nil || errors.Is(existsErr, context.Canceled) || errors.Is(existsErr, context.DeadlineExceeded) {
+				return fmt.Errorf("check chunk store for document %s: %w", docID, existsErr)
+			}
+			common.Warn(fmt.Sprintf("deleteDocumentFull: failed to check chunk store for %s: %v", docID, existsErr))
+		} else if exists {
+			if imgErr := s.deleteDocumentChunkImages(ctx, indexName, doc.KbID, docID); imgErr != nil {
+				if ctx.Err() != nil {
+					return fmt.Errorf("delete chunk images for document %s: %w", docID, imgErr)
+				}
+				common.Warn(fmt.Sprintf("deleteDocumentFull: failed to delete chunk images for %s: %v", docID, imgErr))
+			}
+		}
+	}
 	if err := s.deleteDocEngineData(ctx, docID, kb.TenantID, doc.KbID, variants, taskTypes); err != nil {
 		return err
 	}
-	fileIDs, err := s.deleteDocRecordWithCounters(ctx, doc, kb.ID, true)
+	fileIDs, err := s.deleteDocRecordWithCountersAndLogs(ctx, doc, kb.ID, true, true, ingestionTaskIDs)
 	if err != nil {
 		return err
 	}
@@ -604,6 +634,10 @@ func (s *DocumentService) deleteDocEngineData(ctx context.Context, docID, tenant
 // failure into "the delete reports an error although the document is gone",
 // and the retry cannot do anything about it because the row is gone.
 func (s *DocumentService) deleteDocRecordWithCounters(ctx context.Context, doc *entity.Document, kbID string, dropMappings bool) ([]string, error) {
+	return s.deleteDocRecordWithCountersAndLogs(ctx, doc, kbID, dropMappings, false, nil)
+}
+
+func (s *DocumentService) deleteDocRecordWithCountersAndLogs(ctx context.Context, doc *entity.Document, kbID string, dropMappings, purgeLogsAndTasks bool, capturedIngestionTaskIDs []string) ([]string, error) {
 	var fileIDs []string
 	err := dao.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		fileIDs = nil
@@ -613,6 +647,12 @@ func (s *DocumentService) deleteDocRecordWithCounters(ctx context.Context, doc *
 				return fmt.Errorf("load the file mappings of document %s: %w", doc.ID, mapErr)
 			}
 			fileIDs = uniqueFileIDs(mappings)
+		}
+
+		if purgeLogsAndTasks {
+			if err := purgeDocumentLogsAndLegacyTasksTx(tx, doc.ID, capturedIngestionTaskIDs); err != nil {
+				return err
+			}
 		}
 
 		result := tx.Where("id = ?", doc.ID).Delete(&entity.Document{})
@@ -694,6 +734,58 @@ func (s *DocumentService) deleteDocRecordWithCounters(ctx context.Context, doc *
 		return nil, err
 	}
 	return fileIDs, nil
+}
+
+const documentLogDeleteBatchSize = 1000
+
+func purgeDocumentLogsAndLegacyTasksTx(tx *gorm.DB, docID string, capturedIngestionTaskIDs []string) error {
+	var remainingTaskIDs []string
+	if err := tx.Model(&entity.IngestionTask{}).
+		Where("document_id = ?", docID).
+		Pluck("id", &remainingTaskIDs).Error; err != nil {
+		return fmt.Errorf("list remaining ingestion tasks for document %s: %w", docID, err)
+	}
+	var pipelineLogIDs []string
+	if err := tx.Model(&entity.PipelineOperationLog{}).
+		Where("document_id = ?", docID).
+		Pluck("id", &pipelineLogIDs).Error; err != nil {
+		return fmt.Errorf("list pipeline operation logs for document %s: %w", docID, err)
+	}
+
+	taskIDSet := make(map[string]struct{}, len(capturedIngestionTaskIDs)+len(remainingTaskIDs)+len(pipelineLogIDs))
+	allTaskIDs := make([]string, 0, len(capturedIngestionTaskIDs)+len(remainingTaskIDs)+len(pipelineLogIDs))
+	for _, list := range [][]string{capturedIngestionTaskIDs, remainingTaskIDs, pipelineLogIDs} {
+		for _, id := range list {
+			if id == "" {
+				continue
+			}
+			if _, ok := taskIDSet[id]; ok {
+				continue
+			}
+			taskIDSet[id] = struct{}{}
+			allTaskIDs = append(allTaskIDs, id)
+		}
+	}
+
+	for start := 0; start < len(allTaskIDs); start += documentLogDeleteBatchSize {
+		end := min(start+documentLogDeleteBatchSize, len(allTaskIDs))
+		if err := tx.Where("task_id IN ?", allTaskIDs[start:end]).Delete(&entity.IngestionTaskLog{}).Error; err != nil {
+			return fmt.Errorf("delete ingestion task logs for document %s: %w", docID, err)
+		}
+	}
+	for start := 0; start < len(pipelineLogIDs); start += documentLogDeleteBatchSize {
+		end := min(start+documentLogDeleteBatchSize, len(pipelineLogIDs))
+		if err := tx.Where("pipeline_log_id IN ?", pipelineLogIDs[start:end]).Delete(&entity.IngestionTaskLog{}).Error; err != nil {
+			return fmt.Errorf("delete pipeline task logs for document %s: %w", docID, err)
+		}
+	}
+	if err := tx.Where("document_id = ?", docID).Delete(&entity.PipelineOperationLog{}).Error; err != nil {
+		return fmt.Errorf("delete pipeline operation logs for document %s: %w", docID, err)
+	}
+	if err := tx.Where("doc_id = ?", docID).Delete(&entity.Task{}).Error; err != nil {
+		return fmt.Errorf("delete legacy tasks for document %s: %w", docID, err)
+	}
+	return nil
 }
 
 func (s *DocumentService) rollbackAddFileFromKBError(ctx context.Context, doc *entity.Document, kbID string, err error) error {

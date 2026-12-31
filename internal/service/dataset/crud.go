@@ -567,13 +567,31 @@ func (d *DatasetService) DeleteDatasetTx(ctx context.Context, db *gorm.DB, kb *e
 			Where("dataset_id = ?", kb.ID).Order("id").Pluck("id", &ingestionTaskIDs).Error; err != nil {
 			return fmt.Errorf("lock ingestion tasks for dataset %s: %w", kb.ID, err)
 		}
-		if len(ingestionTaskIDs) > 0 {
-			if err := tx.Where("task_id IN ?", ingestionTaskIDs).Delete(&entity.IngestionTaskLog{}).Error; err != nil {
-				return fmt.Errorf("delete ingestion task logs for dataset %s: %w", kb.ID, err)
-			}
-			if err := tx.Where("id IN ?", ingestionTaskIDs).Delete(&entity.IngestionTask{}).Error; err != nil {
-				return fmt.Errorf("delete ingestion tasks for dataset %s: %w", kb.ID, err)
-			}
+
+		pipelineLogIDs, err := collectDatasetPipelineLogIDsTx(tx, kb.ID, docIDs)
+		if err != nil {
+			return fmt.Errorf("list pipeline operation logs for dataset %s: %w", kb.ID, err)
+		}
+		if err := deleteByStringIDBatches(tx, &entity.IngestionTaskLog{}, "task_id", ingestionTaskIDs); err != nil {
+			return fmt.Errorf("delete ingestion task logs for dataset %s: %w", kb.ID, err)
+		}
+		if err := deleteByStringIDBatches(tx, &entity.IngestionTaskLog{}, "task_id", pipelineLogIDs); err != nil {
+			return fmt.Errorf("delete dataset compile task logs for dataset %s: %w", kb.ID, err)
+		}
+		if err := deleteByStringIDBatches(tx, &entity.IngestionTaskLog{}, "pipeline_log_id", pipelineLogIDs); err != nil {
+			return fmt.Errorf("delete historical pipeline task logs for dataset %s: %w", kb.ID, err)
+		}
+		if err := deleteByStringIDBatches(tx, &entity.IngestionTask{}, "id", ingestionTaskIDs); err != nil {
+			return fmt.Errorf("delete ingestion tasks for dataset %s: %w", kb.ID, err)
+		}
+		if err := deleteByStringIDBatches(tx, &entity.PipelineOperationLog{}, "id", pipelineLogIDs); err != nil {
+			return fmt.Errorf("delete pipeline operation logs for dataset %s: %w", kb.ID, err)
+		}
+		if err := tx.Where("kb_id = ?", kb.ID).Delete(&entity.SyncLogs{}).Error; err != nil {
+			return fmt.Errorf("delete sync logs for dataset %s: %w", kb.ID, err)
+		}
+		if err := tx.Where("kb_id = ?", kb.ID).Delete(&entity.Connector2Kb{}).Error; err != nil {
+			return fmt.Errorf("delete connector dataset links for dataset %s: %w", kb.ID, err)
 		}
 
 		// Delete index tasks referencing this KB.
@@ -656,6 +674,60 @@ func (d *DatasetService) DeleteDatasetTx(ctx context.Context, db *gorm.DB, kb *e
 		return plan, err
 	}
 	return plan, nil
+}
+
+const datasetDeleteBatchSize = 1000
+
+// collectDatasetPipelineLogIDsTx queries pipeline_operation_log IDs via indexed
+// kb_id and document_id lookups separately to avoid an OR across two columns
+// falling back to a full-table scan.
+func collectDatasetPipelineLogIDsTx(tx *gorm.DB, kbID string, docIDs []string) ([]string, error) {
+	var kbLogIDs []string
+	if err := tx.Model(&entity.PipelineOperationLog{}).
+		Where("kb_id = ?", kbID).Order("id").Pluck("id", &kbLogIDs).Error; err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(kbLogIDs))
+	out := make([]string, 0, len(kbLogIDs))
+	for _, id := range kbLogIDs {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	for start := 0; start < len(docIDs); start += datasetDeleteBatchSize {
+		end := min(start+datasetDeleteBatchSize, len(docIDs))
+		var docLogIDs []string
+		if err := tx.Model(&entity.PipelineOperationLog{}).
+			Where("document_id IN ?", docIDs[start:end]).Order("id").Pluck("id", &docLogIDs).Error; err != nil {
+			return nil, err
+		}
+		for _, id := range docLogIDs {
+			if id == "" {
+				continue
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
+func deleteByStringIDBatches(tx *gorm.DB, model interface{}, column string, ids []string) error {
+	for start := 0; start < len(ids); start += datasetDeleteBatchSize {
+		end := min(start+datasetDeleteBatchSize, len(ids))
+		if err := tx.Where(column+" IN ?", ids[start:end]).Delete(model).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 const (

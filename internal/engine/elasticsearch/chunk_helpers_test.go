@@ -1187,6 +1187,50 @@ func TestDeleteMetadataSurfacesPartialFailures(t *testing.T) {
 	}
 }
 
+func TestDeleteChunksAndDeleteMetadataSetConflictsProceed(t *testing.T) {
+	var seenPaths []string
+	var seenConflicts []string
+	var seenRefresh []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Elastic-Product", "Elasticsearch")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		seenPaths = append(seenPaths, r.URL.Path)
+		seenConflicts = append(seenConflicts, r.URL.Query().Get("conflicts"))
+		seenRefresh = append(seenRefresh, r.URL.Query().Get("refresh"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"deleted":3,"timed_out":false,"failures":[]}`))
+	}))
+	defer server.Close()
+
+	client, err := elasticsearch.NewClient(elasticsearch.Config{Addresses: []string{server.URL}})
+	if err != nil {
+		t.Fatalf("new elasticsearch client: %v", err)
+	}
+	engine := &Engine{client: client}
+
+	if _, err := engine.DeleteChunks(t.Context(), map[string]interface{}{"kb_id": "kb-1"}, "ragflow_tenant", "kb-1"); err != nil {
+		t.Fatalf("DeleteChunks: %v", err)
+	}
+	if _, err := engine.DeleteMetadata(t.Context(), map[string]interface{}{"kb_id": "kb-1"}, "tenant"); err != nil {
+		t.Fatalf("DeleteMetadata: %v", err)
+	}
+
+	if len(seenPaths) != 2 {
+		t.Fatalf("captured %d delete_by_query requests, want 2: %v", len(seenPaths), seenPaths)
+	}
+	for i, got := range seenConflicts {
+		if got != "proceed" {
+			t.Fatalf("request %d (%s) conflicts=%q, want %q", i, seenPaths[i], got, "proceed")
+		}
+		if seenRefresh[i] != "true" {
+			t.Fatalf("request %d (%s) refresh=%q, want %q", i, seenPaths[i], seenRefresh[i], "true")
+		}
+	}
+}
+
 func TestCloneFilterSnapshotIsolatesLaterShouldAppends(t *testing.T) {
 	boolMap := map[string]interface{}{
 		"must":   []interface{}{map[string]interface{}{"term": map[string]interface{}{"kb_id": "kb-1"}}},

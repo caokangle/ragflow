@@ -1041,9 +1041,10 @@ func (e *Engine) DeleteChunks(ctx context.Context, condition map[string]interfac
 	// Execute delete by query with refresh=true
 	refreshTrue := true
 	req := esapi.DeleteByQueryRequest{
-		Index:   []string{fullIndexName},
-		Body:    bytes.NewReader(bodyBytes),
-		Refresh: &refreshTrue,
+		Index:     []string{fullIndexName},
+		Body:      bytes.NewReader(bodyBytes),
+		Conflicts: "proceed",
+		Refresh:   &refreshTrue,
 	}
 
 	res, err := req.Do(ctx, e.client)
