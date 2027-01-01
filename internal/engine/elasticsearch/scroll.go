@@ -128,12 +128,12 @@ func scrollPaginate(
 	var scrollID string
 	for {
 		page, err := fetch(ctx, scrollID)
+		if page.scrollID != "" {
+			scrollID = page.scrollID
+		}
 		if err != nil {
 			closeOnExit(ctx, closeScroll, scrollID)
 			return err
-		}
-		if page.scrollID != "" {
-			scrollID = page.scrollID
 		}
 		if len(page.rows) == 0 {
 			break
@@ -176,11 +176,14 @@ func (e *Engine) scrollOpen(ctx context.Context, indices []string, body []byte) 
 	if res.IsError() {
 		raw, _ := io.ReadAll(res.Body)
 		// A missing index holds no rows, and callers walk sets that may not have
-		// been created yet; shard_not_found_exception or unrelated 404s must still fail.
-		if res.StatusCode == http.StatusNotFound && (len(bytes.TrimSpace(raw)) == 0 || isIndexNotFoundBody(raw)) {
+		// been created yet; shard_not_found_exception, empty 404s, or unrelated 404s must still fail.
+		if res.StatusCode == http.StatusNotFound && isIndexNotFoundBody(raw) {
 			return scrollPage{}, nil
 		}
-		return scrollPage{}, fmt.Errorf("elasticsearch scroll open: %s", strings.TrimSpace(string(raw)))
+		if trimmed := strings.TrimSpace(string(raw)); trimmed != "" {
+			return scrollPage{}, fmt.Errorf("elasticsearch scroll open (%s): %s", res.Status(), trimmed)
+		}
+		return scrollPage{}, fmt.Errorf("elasticsearch scroll open: %s", res.Status())
 	}
 	return decodeScrollPage(res.Body)
 }
@@ -221,6 +224,12 @@ func decodeScrollPage(body io.Reader) (scrollPage, error) {
 	var resp scrollResponse
 	if err := json.NewDecoder(body).Decode(&resp); err != nil {
 		return scrollPage{}, fmt.Errorf("elasticsearch scroll decode: %w", err)
+	}
+	if resp.TimedOut {
+		return scrollPage{scrollID: resp.ScrollID}, fmt.Errorf("elasticsearch scroll timed out")
+	}
+	if resp.Shards.Failed > 0 {
+		return scrollPage{scrollID: resp.ScrollID}, fmt.Errorf("elasticsearch scroll partial results: %d of %d shard(s) failed", resp.Shards.Failed, resp.Shards.Total)
 	}
 	page := scrollPage{scrollID: resp.ScrollID, rows: make([]map[string]interface{}, 0, len(resp.Hits.Hits))}
 	for _, hit := range resp.Hits.Hits {

@@ -19,15 +19,20 @@ package task
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"ragflow/internal/dao"
 	"ragflow/internal/engine"
+	esengine "ragflow/internal/engine/elasticsearch"
 	enginetypes "ragflow/internal/engine/types"
 	"ragflow/internal/entity"
 	"ragflow/internal/ingestion"
 	"ragflow/internal/ingestion/component"
+	"ragflow/internal/server/config"
 	"ragflow/internal/storage"
 )
 
@@ -517,4 +522,128 @@ func TestExecute_NonClearingRerunFailurePreservesLiveESReferencedImageAndCleansN
 			t.Fatal("expected conservative skip when ES check fails so live indexed image is never broken")
 		}
 	})
+
+	for _, tc := range []struct {
+		name           string
+		openStatus     int
+		openBody       string
+		wantNewCleaned bool
+	}{
+		{
+			name:           "real ES Walk partial_200 (_shards.failed>0) conservatively preserves active same-key image",
+			openStatus:     http.StatusOK,
+			openBody:       `{"_scroll_id":"s-partial","_shards":{"total":2,"successful":1,"failed":1},"timed_out":false,"hits":{"total":{"value":0,"relation":"eq"},"hits":[]}}`,
+			wantNewCleaned: false,
+		},
+		{
+			name:           "real ES Walk timeout_200 (timed_out=true) conservatively preserves active same-key image",
+			openStatus:     http.StatusOK,
+			openBody:       `{"_scroll_id":"s-timeout","_shards":{"total":1,"successful":1,"failed":0},"timed_out":true,"hits":{"total":{"value":0,"relation":"eq"},"hits":[]}}`,
+			wantNewCleaned: false,
+		},
+		{
+			name:           "real ES Walk empty_404 conservatively preserves active same-key image",
+			openStatus:     http.StatusNotFound,
+			openBody:       "",
+			wantNewCleaned: false,
+		},
+		{
+			name:           "real ES Walk healthy live reference preserves active same-key image and cleans new orphan",
+			openStatus:     http.StatusOK,
+			openBody:       `{"_scroll_id":"s-ok","_shards":{"total":1,"successful":1,"failed":0},"timed_out":false,"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_id":"chunk-same-hash","_source":{"id":"chunk-same-hash","doc_id":"doc-1","kb_id":"kb-1","img_id":"kb-1-chunk-same-hash"}}]}}`,
+			wantNewCleaned: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cleanup := setupPipelineExecutorTestDB(t)
+			t.Cleanup(cleanup)
+
+			if err := dao.DB.Create(&entity.Knowledgebase{
+				ID: "kb-1", TenantID: "tenant-1", Name: "kb-1",
+				CreatedBy: "tenant-1", Permission: "me", EmbdID: "embd-1",
+			}).Error; err != nil {
+				t.Fatalf("seed knowledgebase: %v", err)
+			}
+			if err := dao.DB.Create(&entity.Document{
+				ID: "doc-1", KbID: "kb-1", ParserID: "naive", ParserConfig: entity.JSONMap{},
+				SourceType: "local", Type: "pdf", CreatedBy: "tenant-1", Suffix: ".pdf",
+			}).Error; err != nil {
+				t.Fatalf("seed document: %v", err)
+			}
+
+			store := storage.NewMemoryStorage()
+			if err := store.Put(t.Context(), "kb-1", "chunk-same-hash", []byte("v1-png")); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Put(t.Context(), "kb-1", "sibling-img", []byte("sibling-v1")); err != nil {
+				t.Fatal(err)
+			}
+			factory := storage.GetStorageFactory()
+			prevStore := factory.GetStorage()
+			factory.SetStorage(store)
+			t.Cleanup(func() { factory.SetStorage(prevStore) })
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Elastic-Product", "Elasticsearch")
+				switch {
+				case r.URL.Path == "/" || strings.HasSuffix(r.URL.Path, "/_mapping") || strings.HasPrefix(r.URL.Path, "/_index_template/") || strings.HasPrefix(r.URL.Path, "/_component_template/"):
+					_, _ = w.Write([]byte(`{"acknowledged":true}`))
+				case strings.HasPrefix(r.URL.Path, "/_cat/indices/"):
+					_, _ = w.Write([]byte(`[]`))
+				case strings.HasPrefix(r.URL.Path, "/_search/scroll"):
+					if r.Method == http.MethodDelete {
+						_, _ = w.Write([]byte(`{"succeeded":true}`))
+						return
+					}
+					_, _ = w.Write([]byte(`{"_scroll_id":"s-end","hits":{"hits":[]}}`))
+				case strings.HasSuffix(r.URL.Path, "/_search"):
+					w.WriteHeader(tc.openStatus)
+					if tc.openBody != "" {
+						_, _ = w.Write([]byte(tc.openBody))
+					}
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(server.Close)
+
+			esEng, err := esengine.NewEngine(t.Context(), config.ElasticsearchConfig{Hosts: server.URL})
+			if err != nil {
+				t.Fatalf("esengine.NewEngine: %v", err)
+			}
+			t.Cleanup(func() { _ = esEng.Close() })
+
+			svc, err := NewPipelineExecutor(makeTaskCtx(), "flow-1", 0, &ingestion.Deps{DB: dao.DB, Engine: esEng})
+			if err != nil {
+				t.Fatalf("NewPipelineExecutor: %v", err)
+			}
+			svc = svc.
+				WithLoadDSLFunc(func(context.Context, string) (string, string, error) {
+					return `{"components":{}}`, "", nil
+				}).
+				WithRunPipelineFunc(func(ctx context.Context, _ string) (map[string]any, string, error) {
+					if _, uerr := component.DefaultImageUploader(ctx, "kb-1", "chunk-same-hash", []byte("v2-png")); uerr != nil {
+						return nil, "", uerr
+					}
+					if _, uerr := component.DefaultImageUploader(ctx, "kb-1", "chunk-new-orphan", []byte("orphan-png")); uerr != nil {
+						return nil, "", uerr
+					}
+					return nil, "", errors.New("embedding model request failed")
+				})
+
+			if _, err := svc.Execute(t.Context()); err == nil {
+				t.Fatal("expected Execute to return embedding failure")
+			}
+			if !store.ObjExist(t.Context(), "kb-1", "chunk-same-hash") {
+				t.Fatal("active same-key image chunk-same-hash was deleted after degraded ES Walk")
+			}
+			if !store.ObjExist(t.Context(), "kb-1", "sibling-img") {
+				t.Fatal("sibling image sibling-img was modified")
+			}
+			if store.ObjExist(t.Context(), "kb-1", "chunk-new-orphan") == tc.wantNewCleaned {
+				t.Fatalf("chunk-new-orphan exists = %t, want %t", !tc.wantNewCleaned, !tc.wantNewCleaned)
+			}
+		})
+	}
 }

@@ -323,3 +323,136 @@ func TestWalkProjectsVectorFields(t *testing.T) {
 		}
 	})
 }
+
+func TestWalkRejectsIncompleteResponsesAndClosesScroll(t *testing.T) {
+	const indexName = "ragflow_tenant-a"
+
+	cases := []struct {
+		name           string
+		openStatus     int
+		openBody       string
+		nextStatus     int
+		nextBody       string
+		wantErr        bool
+		wantNextCalls  int
+		wantClearCalls int
+		wantClearedID  string
+	}{
+		{
+			name:           "404 index_not_found_exception is idempotent empty walk",
+			openStatus:     http.StatusNotFound,
+			openBody:       `{"error":{"root_cause":[{"type":"index_not_found_exception"}],"type":"index_not_found_exception"},"status":404}`,
+			wantErr:        false,
+			wantNextCalls:  0,
+			wantClearCalls: 0,
+		},
+		{
+			name:           "404 empty body returns error instead of masquerading as missing index",
+			openStatus:     http.StatusNotFound,
+			openBody:       "",
+			wantErr:        true,
+			wantNextCalls:  0,
+			wantClearCalls: 0,
+		},
+		{
+			name:           "404 mixed index_not_found and shard_not_found returns error",
+			openStatus:     http.StatusNotFound,
+			openBody:       `{"error":{"root_cause":[{"type":"index_not_found_exception"},{"type":"shard_not_found_exception"}],"type":"index_not_found_exception"},"status":404}`,
+			wantErr:        true,
+			wantNextCalls:  0,
+			wantClearCalls: 0,
+		},
+		{
+			name:           "scrollOpen 200 with timed_out=true fails and clears opened scroll cursor",
+			openStatus:     http.StatusOK,
+			openBody:       `{"_scroll_id":"s-open-timeout","_shards":{"total":1,"successful":1,"failed":0},"timed_out":true,"hits":{"total":{"value":0},"hits":[]}}`,
+			wantErr:        true,
+			wantNextCalls:  0,
+			wantClearCalls: 1,
+			wantClearedID:  "s-open-timeout",
+		},
+		{
+			name:           "scrollOpen 200 with _shards.failed>0 fails and clears opened scroll cursor",
+			openStatus:     http.StatusOK,
+			openBody:       `{"_scroll_id":"s-open-partial","_shards":{"total":2,"successful":1,"failed":1},"timed_out":false,"hits":{"total":{"value":0},"hits":[]}}`,
+			wantErr:        true,
+			wantNextCalls:  0,
+			wantClearCalls: 1,
+			wantClearedID:  "s-open-partial",
+		},
+		{
+			name:           "scrollNext 200 with timed_out=true fails and clears latest scroll cursor",
+			openStatus:     http.StatusOK,
+			openBody:       `{"_scroll_id":"s1","_shards":{"total":1,"successful":1,"failed":0},"timed_out":false,"hits":{"total":{"value":2},"hits":[{"_id":"c1","_source":{"id":"c1"}}]}}`,
+			nextStatus:     http.StatusOK,
+			nextBody:       `{"_scroll_id":"s2-timeout","_shards":{"total":1,"successful":1,"failed":0},"timed_out":true,"hits":{"total":{"value":2},"hits":[]}}`,
+			wantErr:        true,
+			wantNextCalls:  1,
+			wantClearCalls: 1,
+			wantClearedID:  "s2-timeout",
+		},
+		{
+			name:           "scrollNext 200 with _shards.failed>0 fails and clears latest scroll cursor",
+			openStatus:     http.StatusOK,
+			openBody:       `{"_scroll_id":"s1","_shards":{"total":2,"successful":2,"failed":0},"timed_out":false,"hits":{"total":{"value":2},"hits":[{"_id":"c1","_source":{"id":"c1"}}]}}`,
+			nextStatus:     http.StatusOK,
+			nextBody:       `{"_scroll_id":"s2-partial","_shards":{"total":2,"successful":1,"failed":1},"timed_out":false,"hits":{"total":{"value":2},"hits":[]}}`,
+			wantErr:        true,
+			wantNextCalls:  1,
+			wantClearCalls: 1,
+			wantClearedID:  "s2-partial",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var nextCalls, clearCalls int
+			var lastClearedID string
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Elastic-Product", "Elasticsearch")
+				switch {
+				case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/_search/scroll"):
+					clearCalls++
+					lastClearedID = strings.TrimPrefix(r.URL.Path, "/_search/scroll/")
+					_, _ = w.Write([]byte(`{"succeeded":true}`))
+				case r.URL.Path == "/_search/scroll":
+					nextCalls++
+					w.WriteHeader(tc.nextStatus)
+					_, _ = w.Write([]byte(tc.nextBody))
+				case r.URL.Path == "/"+indexName+"/_search":
+					w.WriteHeader(tc.openStatus)
+					if tc.openBody != "" {
+						_, _ = w.Write([]byte(tc.openBody))
+					}
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(server.Close)
+
+			engine := newTestEngine(t, server.URL)
+			err := engine.Walk(t.Context(), &types.SearchRequest{
+				IndexNames:   []string{indexName},
+				KbIDs:        []string{"kb-1"},
+				SelectFields: []string{"id", "img_id"},
+			}, func([]map[string]interface{}) error {
+				return nil
+			})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Walk err = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if nextCalls != tc.wantNextCalls {
+				t.Fatalf("scroll next calls = %d, want %d", nextCalls, tc.wantNextCalls)
+			}
+			if clearCalls != tc.wantClearCalls {
+				t.Fatalf("clear scroll calls = %d, want %d", clearCalls, tc.wantClearCalls)
+			}
+			if tc.wantClearedID != "" && lastClearedID != tc.wantClearedID {
+				t.Fatalf("cleared scroll_id = %q, want %q", lastClearedID, tc.wantClearedID)
+			}
+		})
+	}
+}
